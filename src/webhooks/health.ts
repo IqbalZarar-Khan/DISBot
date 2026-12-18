@@ -5,6 +5,8 @@ import * as path from 'path';
 import jwt from 'jsonwebtoken';
 import { config } from '../config';
 import { isRedisConnected, getRedis } from '../database/redis';
+import { isClientIpExplicitlyTrusted, resolveClientIp } from '../auth/trustedIps';
+import { extractBearerOrQueryToken, verifyApiToken } from '../auth/tokenManager';
 
 export type DependencyStatus = 'ok' | 'degraded' | 'connecting' | 'setup_mode' | 'standby' | 'unconfigured';
 
@@ -572,9 +574,23 @@ export function verifyHealthAuthToken(token: string): boolean {
     return false;
 }
 
-export function isHealthAuthorized(request: FastifyRequest): boolean {
-    const token = extractHealthToken(request);
-    return verifyHealthAuthToken(token);
+export async function isHealthAuthorized(request: FastifyRequest): Promise<boolean> {
+    const clientIp = resolveClientIp({
+        ip: request.ip || '',
+        headers: (request.headers || {}) as Record<string, unknown>,
+    });
+    if (clientIp && await isClientIpExplicitlyTrusted(clientIp)) {
+        return true;
+    }
+
+    const token = extractBearerOrQueryToken(request, true) || extractHealthToken(request);
+    if (!token) return false;
+
+    if (verifyHealthAuthToken(token)) {
+        return true;
+    }
+
+    return verifyApiToken('health', token);
 }
 
 export async function getPublicHealthStatus(
@@ -636,14 +652,14 @@ export function registerHealthRoutes(
     });
 
     fastify.get('/health/details', async (request: FastifyRequest, reply: FastifyReply) => {
-        if (!isHealthAuthorized(request)) {
+        if (!(await isHealthAuthorized(request))) {
             return sendHealthUnauthorized(request, reply, true);
         }
         return reply.type('text/html; charset=utf-8').send(getHealthHTML());
     });
 
     fastify.get('/health/data', async (request: FastifyRequest, reply: FastifyReply) => {
-        if (!isHealthAuthorized(request)) {
+        if (!(await isHealthAuthorized(request))) {
             return sendHealthUnauthorized(request, reply, false);
         }
         const payload = await getHealthPayload(deps, { recordProbe: true, endpoint: 'GET /health/data' });

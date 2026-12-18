@@ -6,12 +6,14 @@ import { setupWizardPlugin } from './wizard';
 import { routeWebhookEvent } from './router';
 import { enqueueWebhookEvent } from '../queue/webhookQueue';
 import { isRedisConnected } from '../database/redis';
-import { dashboardPlugin } from './dashboard';
+import { dashboardPlugin, registerDashboardApiRoutes } from './dashboard';
 import { registerHealthRoutes } from './health';
 import { logWebhookReceived } from '../database/webhookCache';
 import { isDuplicateAsync, isGhostWebhook, startFilterCleanupInterval } from './webhookFilters';
 import { registerMetricsRoute } from './metrics';
 import { config } from '../config';
+import { getFastifyTrustProxyConfig } from '../auth/trustedIps';
+import { sanitizeUrlPath } from '../utils/redact';
 
 let fastify: FastifyInstance | null = null;
 
@@ -23,6 +25,7 @@ export async function startWebhookServer(port: number, webhookSecret: string): P
         logger: false, // We use our own logger
         ignoreTrailingSlash: true,
         ignoreDuplicateSlashes: true,
+        trustProxy: getFastifyTrustProxyConfig({ warn: true }),
     });
 
     // Start the dedup/ghost filter state cleanup (idempotent)
@@ -52,12 +55,15 @@ export async function startWebhookServer(port: number, webhookSecret: string): P
     // Mount the analytics dashboard
     await fastify.register(dashboardPlugin, { prefix: '/dashboard' });
 
+    // Mount the combined dashboard API routes (/api/dashboard/overview)
+    registerDashboardApiRoutes(fastify);
+
     // ── Sentry Fastify Error Hook ────────────────────────────────────
     fastify.addHook('onError', async (request, _reply, error) => {
         try {
             const { captureError } = await import('../utils/sentry');
             captureError(error, {
-                url: request.url,
+                url: sanitizeUrlPath(request.url),
                 method: request.method,
             });
         } catch {

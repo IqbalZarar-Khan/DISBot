@@ -1,12 +1,25 @@
 import Fastify, { FastifyInstance } from 'fastify';
 import jwt from 'jsonwebtoken';
 import { config } from '../../config';
+import * as db from '../../database/db';
 import {
     registerHealthRoutes,
     resetHealthState,
     getRegionName,
     HealthCheckDependencies,
 } from '../health';
+import { addTrustedIp, invalidateTrustedIpCache, removeTrustedIp } from '../../auth/trustedIps';
+import { generateApiToken, resetTokenCacheForTests, revokeApiToken } from '../../auth/tokenManager';
+
+jest.mock('../../database/db', () => ({
+    getConfig: jest.fn(),
+    setConfig: jest.fn(),
+}));
+
+jest.mock('../../database/redis', () => ({
+    isRedisConnected: jest.fn(() => false),
+    getRedis: jest.fn(() => null),
+}));
 
 function extractInlineScripts(html: string): string[] {
     const scripts: string[] = [];
@@ -21,6 +34,9 @@ function extractInlineScripts(html: string): string[] {
 const MANAGED_ENV_KEYS = [
     'HEALTH_TOKEN',
     'METRICS_TOKEN',
+    'METRICS_ALLOWED_IPS',
+    'TRUST_PROXY',
+    'CLOUDFLARE_PROXIED',
     'WEBHOOK_SECRET',
     'DEPLOY_REGION',
     'REGION',
@@ -36,6 +52,7 @@ describe('health routes', () => {
     let deps: HealthCheckDependencies;
     let savedEnv: Record<string, string | undefined>;
     let savedWebhookSecret: string;
+    let memStore: Map<string, string>;
 
     beforeEach(async () => {
         savedEnv = {};
@@ -45,6 +62,14 @@ describe('health routes', () => {
         }
         savedWebhookSecret = config.webhookSecret;
         config.webhookSecret = '';
+
+        memStore = new Map<string, string>();
+        (db.getConfig as jest.Mock).mockImplementation(async (key: string) => memStore.get(key) ?? null);
+        (db.setConfig as jest.Mock).mockImplementation(async (key: string, value: string) => {
+            memStore.set(key, value);
+        });
+        invalidateTrustedIpCache();
+        resetTokenCacheForTests();
 
         resetHealthState();
         deps = {
@@ -77,6 +102,8 @@ describe('health routes', () => {
 
     afterEach(async () => {
         await app.close();
+        invalidateTrustedIpCache();
+        resetTokenCacheForTests();
         config.webhookSecret = savedWebhookSecret;
         for (const key of MANAGED_ENV_KEYS) {
             if (savedEnv[key] === undefined) {
@@ -269,6 +296,98 @@ describe('health routes', () => {
             });
             expect(dataRes.statusCode).toBe(200);
             expect(dataRes.json().payload.status).toBe('ok');
+        });
+
+        it('allows explicitly trusted IPs (/trustedip & METRICS_ALLOWED_IPS) without auto-trusting loopback', async () => {
+            // Default loopback 127.0.0.1 is NOT auto-trusted on /health/*
+            const loopbackDenied = await app.inject({
+                method: 'GET',
+                url: '/health/data',
+                remoteAddress: '127.0.0.1',
+            });
+            expect(loopbackDenied.statusCode).toBe(401);
+
+            await addTrustedIp('203.0.113.0/24', { actorId: 'admin-1', actorTag: 'Admin#0001' });
+
+            const trustedDetails = await app.inject({
+                method: 'GET',
+                url: '/health/details',
+                remoteAddress: '203.0.113.42',
+            });
+            expect(trustedDetails.statusCode).toBe(200);
+
+            const trustedData = await app.inject({
+                method: 'GET',
+                url: '/health/data',
+                remoteAddress: '::ffff:203.0.113.42',
+            });
+            expect(trustedData.statusCode).toBe(200);
+
+            await removeTrustedIp('203.0.113.0/24', { actorId: 'admin-1', actorTag: 'Admin#0001' });
+            const revokedRes = await app.inject({
+                method: 'GET',
+                url: '/health/data',
+                remoteAddress: '203.0.113.42',
+            });
+            expect(revokedRes.statusCode).toBe(401);
+
+            process.env.METRICS_ALLOWED_IPS = '198.51.100.10';
+            const envTrustedRes = await app.inject({
+                method: 'GET',
+                url: '/health/data',
+                remoteAddress: '198.51.100.10',
+            });
+            expect(envTrustedRes.statusCode).toBe(200);
+        });
+
+        it('accepts bot-generated health API tokens and rejects immediately after revocation', async () => {
+            const generated = await generateApiToken('health', 'admin-1');
+
+            const bearerRes = await app.inject({
+                method: 'GET',
+                url: '/health/data',
+                remoteAddress: '203.0.113.99',
+                headers: { authorization: `Bearer ${generated.token}` },
+            });
+            expect(bearerRes.statusCode).toBe(200);
+
+            const queryRes = await app.inject({
+                method: 'GET',
+                url: `/health/details?token=${generated.token}`,
+                remoteAddress: '203.0.113.99',
+            });
+            expect(queryRes.statusCode).toBe(200);
+
+            await revokeApiToken('health', 'admin-1');
+
+            const afterRevoke = await app.inject({
+                method: 'GET',
+                url: '/health/data',
+                remoteAddress: '203.0.113.99',
+                headers: { authorization: `Bearer ${generated.token}` },
+            });
+            expect(afterRevoke.statusCode).toBe(401);
+        });
+
+        it('ignores CF-Connecting-IP unless CLOUDFLARE_PROXIED=true', async () => {
+            process.env.METRICS_ALLOWED_IPS = '198.51.100.10';
+
+            const spoofedRes = await app.inject({
+                method: 'GET',
+                url: '/health/data',
+                remoteAddress: '203.0.113.77',
+                headers: { 'cf-connecting-ip': '198.51.100.10' },
+            });
+            expect(spoofedRes.statusCode).toBe(401);
+
+            process.env.CLOUDFLARE_PROXIED = 'true';
+            const proxiedRes = await app.inject({
+                method: 'GET',
+                url: '/health/data',
+                remoteAddress: '173.245.48.1',
+                headers: { 'cf-connecting-ip': '198.51.100.10' },
+            });
+            expect(proxiedRes.statusCode).toBe(200);
         });
     });
 

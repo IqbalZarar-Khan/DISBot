@@ -1,4 +1,5 @@
 import Fastify, { FastifyInstance } from 'fastify';
+import * as db from '../../database/db';
 import {
     MetricsDependencies,
     WEBHOOK_DURATION_BUCKETS,
@@ -8,6 +9,8 @@ import {
     registerMetricsRoute,
     resetMetricsForTests,
 } from '../metrics';
+import { addTrustedIp, getFastifyTrustProxyConfig, invalidateTrustedIpCache, removeTrustedIp } from '../../auth/trustedIps';
+import { generateApiToken, resetTokenCacheForTests, revokeApiToken } from '../../auth/tokenManager';
 import {
     recordDiscordApiError,
     recordDiscordRateLimit,
@@ -15,6 +18,16 @@ import {
     sendChannelWithRetry,
 } from '../../utils/errorHandler';
 import { routeWebhookEvent } from '../router';
+
+jest.mock('../../database/db', () => ({
+    getConfig: jest.fn(),
+    setConfig: jest.fn(),
+}));
+
+jest.mock('../../database/redis', () => ({
+    isRedisConnected: jest.fn(() => false),
+    getRedis: jest.fn(() => null),
+}));
 
 jest.mock('../../database/webhookCache', () => ({
     markWebhookProcessed: jest.fn().mockResolvedValue(undefined),
@@ -44,12 +57,15 @@ const MANAGED_ENV_KEYS = [
     'METRICS_BASIC_AUTH',
     'METRICS_ALLOWED_IPS',
     'METRICS_ALLOW_PUBLIC',
+    'TRUST_PROXY',
+    'CLOUDFLARE_PROXIED',
 ] as const;
 
 describe('Prometheus /metrics endpoint & instrumentation', () => {
     let app: FastifyInstance;
     let savedEnv: Record<string, string | undefined>;
     let deps: MetricsDependencies;
+    let memStore: Map<string, string>;
 
     beforeEach(async () => {
         savedEnv = {};
@@ -58,6 +74,13 @@ describe('Prometheus /metrics endpoint & instrumentation', () => {
             delete process.env[key];
         }
 
+        memStore = new Map<string, string>();
+        (db.getConfig as jest.Mock).mockImplementation(async (key: string) => memStore.get(key) ?? null);
+        (db.setConfig as jest.Mock).mockImplementation(async (key: string, value: string) => {
+            memStore.set(key, value);
+        });
+        invalidateTrustedIpCache();
+        resetTokenCacheForTests();
         resetMetricsForTests();
 
         deps = {
@@ -86,6 +109,8 @@ describe('Prometheus /metrics endpoint & instrumentation', () => {
 
     afterEach(async () => {
         await app.close();
+        invalidateTrustedIpCache();
+        resetTokenCacheForTests();
         for (const key of MANAGED_ENV_KEYS) {
             if (savedEnv[key] === undefined) {
                 delete process.env[key];
@@ -288,6 +313,143 @@ describe('Prometheus /metrics endpoint & instrumentation', () => {
                 headers: { authorization: 'Bearer tok-123' },
             });
             expect(goodBoth.statusCode).toBe(200);
+        });
+
+        it('supports CIDR ranges in METRICS_ALLOWED_IPS', async () => {
+            process.env.METRICS_ALLOWED_IPS = '10.20.0.0/16';
+
+            const inRange = await app.inject({
+                method: 'GET',
+                url: '/metrics',
+                remoteAddress: '10.20.5.9',
+            });
+            expect(inRange.statusCode).toBe(200);
+
+            const mappedInRange = await app.inject({
+                method: 'GET',
+                url: '/metrics',
+                remoteAddress: '::ffff:10.20.5.9',
+            });
+            expect(mappedInRange.statusCode).toBe(200);
+
+            const outOfRange = await app.inject({
+                method: 'GET',
+                url: '/metrics',
+                remoteAddress: '10.21.0.1',
+            });
+            expect(outOfRange.statusCode).toBe(403);
+        });
+
+        it('authorizes dynamic /trustedip entries immediately and revokes on removal', async () => {
+            await addTrustedIp('198.51.100.0/24', { actorId: 'admin-1', actorTag: 'Admin#0001' });
+
+            const trustedRes = await app.inject({
+                method: 'GET',
+                url: '/metrics',
+                remoteAddress: '198.51.100.42',
+            });
+            expect(trustedRes.statusCode).toBe(200);
+
+            await removeTrustedIp('198.51.100.0/24', { actorId: 'admin-1', actorTag: 'Admin#0001' });
+
+            const removedRes = await app.inject({
+                method: 'GET',
+                url: '/metrics',
+                remoteAddress: '198.51.100.42',
+            });
+            expect(removedRes.statusCode).toBe(403);
+        });
+
+        it('enforces bot-generated metrics API token (including on loopback) and restores fallback on revoke', async () => {
+            const generated = await generateApiToken('metrics', 'admin-1');
+
+            const loopbackNoToken = await app.inject({
+                method: 'GET',
+                url: '/metrics',
+                remoteAddress: '127.0.0.1',
+            });
+            expect(loopbackNoToken.statusCode).toBe(401);
+
+            const loopbackWrongToken = await app.inject({
+                method: 'GET',
+                url: '/metrics',
+                remoteAddress: '127.0.0.1',
+                headers: { authorization: 'Bearer wrong-token' },
+            });
+            expect(loopbackWrongToken.statusCode).toBe(401);
+
+            const externalValidBearer = await app.inject({
+                method: 'GET',
+                url: '/metrics',
+                remoteAddress: '203.0.113.42',
+                headers: { authorization: `Bearer ${generated.token}` },
+            });
+            expect(externalValidBearer.statusCode).toBe(200);
+
+            const externalValidQuery = await app.inject({
+                method: 'GET',
+                url: `/metrics?token=${generated.token}`,
+                remoteAddress: '203.0.113.42',
+            });
+            expect(externalValidQuery.statusCode).toBe(200);
+
+            await revokeApiToken('metrics', 'admin-1');
+
+            const externalAfterRevoke = await app.inject({
+                method: 'GET',
+                url: '/metrics',
+                remoteAddress: '203.0.113.42',
+                headers: { authorization: `Bearer ${generated.token}` },
+            });
+            expect(externalAfterRevoke.statusCode).toBe(403);
+
+            const loopbackFallback = await app.inject({
+                method: 'GET',
+                url: '/metrics',
+                remoteAddress: '127.0.0.1',
+            });
+            expect(loopbackFallback.statusCode).toBe(200);
+        });
+
+        it('blocks X-Forwarded-For spoofing under TRUST_PROXY=loopback and honors CF-Connecting-IP only when CLOUDFLARE_PROXIED=true', async () => {
+            const proxyApp = Fastify({
+                logger: false,
+                trustProxy: getFastifyTrustProxyConfig({ warn: false }),
+            });
+            registerMetricsRoute(proxyApp, deps);
+            await proxyApp.ready();
+
+            try {
+                // External attacker spoofing X-Forwarded-For: 127.0.0.1 is rejected with 403
+                const spoofedXff = await proxyApp.inject({
+                    method: 'GET',
+                    url: '/metrics',
+                    remoteAddress: '203.0.113.99',
+                    headers: { 'x-forwarded-for': '127.0.0.1' },
+                });
+                expect(spoofedXff.statusCode).toBe(403);
+
+                // Spoofed CF-Connecting-IP is ignored while CLOUDFLARE_PROXIED is false/unset
+                process.env.METRICS_ALLOWED_IPS = '198.51.100.5';
+                const spoofedCf = await proxyApp.inject({
+                    method: 'GET',
+                    url: '/metrics',
+                    remoteAddress: '203.0.113.99',
+                    headers: { 'cf-connecting-ip': '198.51.100.5' },
+                });
+                expect(spoofedCf.statusCode).toBe(403);
+
+                process.env.CLOUDFLARE_PROXIED = 'true';
+                const validCf = await proxyApp.inject({
+                    method: 'GET',
+                    url: '/metrics',
+                    remoteAddress: '173.245.48.1',
+                    headers: { 'cf-connecting-ip': '198.51.100.5' },
+                });
+                expect(validCf.statusCode).toBe(200);
+            } finally {
+                await proxyApp.close();
+            }
         });
     });
 

@@ -3,6 +3,8 @@ import { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { getDiagnosticCounters } from '../commands/admin/status';
 import { isRedisConnected } from '../database/redis';
 import { getWebhookQueue } from '../queue/webhookQueue';
+import { getEnvTrustedIps, isIpTrusted, listTrustedIps, resolveClientIp } from '../auth/trustedIps';
+import { extractBearerOrQueryToken, getTokenMetadata, verifyApiToken } from '../auth/tokenManager';
 
 export const DEFAULT_LOOPBACK_IPS = ['127.0.0.1', '::1', '::ffff:127.0.0.1'] as const;
 
@@ -132,23 +134,8 @@ function verifyBasicAuthHeader(request: FastifyRequest, expectedCredentials: str
     return userMatch && passMatch;
 }
 
-function isIpInAllowlist(clientIp: string, allowlist: readonly string[]): boolean {
-    const normalizedClient = normalizeIp(clientIp);
-    if (!normalizedClient) return false;
-    return allowlist.some((allowed) => normalizeIp(allowed) === normalizedClient);
-}
-
 /**
- * Authorize a request to `/metrics`.
- *
- * Rules:
- * 1. If `METRICS_ALLOWED_IPS` is explicitly set, the client IP must be in that list (403 otherwise).
- * 2. If `METRICS_TOKEN` and/or `METRICS_BASIC_AUTH` are configured, valid Bearer/`?token=`
- *    or Basic credentials are required (401 otherwise).
- * 3. When neither `METRICS_TOKEN` nor `METRICS_BASIC_AUTH` is configured:
- *    - If `METRICS_ALLOW_PUBLIC=true` (and no `METRICS_ALLOWED_IPS` rejected it), allow.
- *    - Otherwise allow only `METRICS_ALLOWED_IPS` (defaulting to loopback IPs
- *      `127.0.0.1`, `::1`, `::ffff:127.0.0.1`), returning 403 for all other IPs.
+ * Authorize a request to `/metrics` (synchronous env/CIDR-only check kept for compatibility).
  */
 export function authorizeMetricsRequest(request: FastifyRequest): MetricsAuthResult {
     const metricsToken = (process.env.METRICS_TOKEN || '').trim();
@@ -156,11 +143,14 @@ export function authorizeMetricsRequest(request: FastifyRequest): MetricsAuthRes
     const rawAllowedIps = (process.env.METRICS_ALLOWED_IPS || '').trim();
     const allowPublic = (process.env.METRICS_ALLOW_PUBLIC || '').trim().toLowerCase() === 'true';
 
-    const configuredIps = parseAllowedIps(rawAllowedIps);
-    const hasExplicitIpAllowlist = configuredIps.length > 0;
-    const clientIp = request.ip || '';
+    const envTrustedIps = getEnvTrustedIps();
+    const hasExplicitIpAllowlist = rawAllowedIps.length > 0;
+    const clientIp = resolveClientIp({
+        ip: request.ip || '',
+        headers: (request.headers || {}) as Record<string, unknown>,
+    });
 
-    if (hasExplicitIpAllowlist && !isIpInAllowlist(clientIp, configuredIps)) {
+    if (hasExplicitIpAllowlist && !isIpTrusted(clientIp, envTrustedIps)) {
         return {
             authorized: false,
             statusCode: 403,
@@ -189,7 +179,81 @@ export function authorizeMetricsRequest(request: FastifyRequest): MetricsAuthRes
         return { authorized: true, statusCode: 200 };
     }
 
-    if (isIpInAllowlist(clientIp, DEFAULT_LOOPBACK_IPS)) {
+    if (isIpTrusted(clientIp, DEFAULT_LOOPBACK_IPS)) {
+        return { authorized: true, statusCode: 200 };
+    }
+
+    return {
+        authorized: false,
+        statusCode: 403,
+        error: 'Forbidden',
+    };
+}
+
+/**
+ * Authorize a request to `/metrics` with dynamic trusted IPs and bot-managed API tokens.
+ *
+ * Rules:
+ * 1. If the resolved client IP matches a dynamic `/trustedip` entry, authorize immediately (200).
+ * 2. If `METRICS_ALLOWED_IPS` is explicitly set, the client IP must match it via CIDR-aware check (403 otherwise).
+ * 3. If `METRICS_TOKEN`, `METRICS_BASIC_AUTH`, or an active bot-generated `'metrics'` API token is configured,
+ *    a valid Bearer/`?token=` or Basic credential is required (401 otherwise — including from loopback).
+ * 4. When no token/basic auth is configured:
+ *    - If `METRICS_ALLOW_PUBLIC=true` or `METRICS_ALLOWED_IPS` allowed the IP, return 200.
+ *    - Otherwise allow only `DEFAULT_LOOPBACK_IPS`, returning 403 for all other IPs.
+ */
+export async function authorizeMetricsRequestAsync(request: FastifyRequest): Promise<MetricsAuthResult> {
+    const metricsToken = (process.env.METRICS_TOKEN || '').trim();
+    const metricsBasicAuth = (process.env.METRICS_BASIC_AUTH || '').trim();
+    const rawAllowedIps = (process.env.METRICS_ALLOWED_IPS || '').trim();
+    const allowPublic = (process.env.METRICS_ALLOW_PUBLIC || '').trim().toLowerCase() === 'true';
+
+    const clientIp = resolveClientIp({
+        ip: request.ip || '',
+        headers: (request.headers || {}) as Record<string, unknown>,
+    });
+
+    const { dynamic, env } = await listTrustedIps();
+    const dynamicEntries = dynamic.map((record) => record.entry);
+    if (dynamicEntries.length > 0 && isIpTrusted(clientIp, dynamicEntries)) {
+        return { authorized: true, statusCode: 200 };
+    }
+
+    const hasExplicitIpAllowlist = rawAllowedIps.length > 0;
+    if (hasExplicitIpAllowlist && !isIpTrusted(clientIp, env)) {
+        return {
+            authorized: false,
+            statusCode: 403,
+            error: 'Forbidden',
+        };
+    }
+
+    const token = extractBearerOrQueryToken(request, true) || '';
+    const hasEnvTokenAuth = metricsToken.length > 0;
+    const hasBasicAuth = metricsBasicAuth.length > 0;
+    const botTokenValid = token ? await verifyApiToken('metrics', token) : false;
+    const tokenMetadata = await getTokenMetadata();
+    const hasBotMetricsToken = Boolean(tokenMetadata.metrics);
+
+    if (hasEnvTokenAuth || hasBasicAuth || hasBotMetricsToken) {
+        const envTokenValid = hasEnvTokenAuth && Boolean(token) && timingSafeEqualStr(token, metricsToken);
+        const basicValid = hasBasicAuth && verifyBasicAuthHeader(request, metricsBasicAuth);
+        if (envTokenValid || botTokenValid || basicValid) {
+            return { authorized: true, statusCode: 200 };
+        }
+        return {
+            authorized: false,
+            statusCode: 401,
+            error: 'Unauthorized',
+            challengeBasic: hasBasicAuth,
+        };
+    }
+
+    if (allowPublic || hasExplicitIpAllowlist) {
+        return { authorized: true, statusCode: 200 };
+    }
+
+    if (isIpTrusted(clientIp, DEFAULT_LOOPBACK_IPS)) {
         return { authorized: true, statusCode: 200 };
     }
 
@@ -345,7 +409,7 @@ export function registerMetricsRoute(
     deps: MetricsDependencies = {}
 ): void {
     fastify.get('/metrics', async (request: FastifyRequest, reply: FastifyReply) => {
-        const auth = authorizeMetricsRequest(request);
+        const auth = await authorizeMetricsRequestAsync(request);
         if (!auth.authorized) {
             if (auth.challengeBasic) {
                 reply.header('WWW-Authenticate', 'Basic realm="DISBot Metrics"');

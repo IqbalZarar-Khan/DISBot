@@ -6,6 +6,7 @@ import { config, validateConfig } from './config';
 import { initSupabase } from './database/supabase';
 import { initDatabase } from './database/db';
 import { initLogger, logger } from './utils/logger';
+import { redactSecrets } from './utils/redact';
 import { startWebhookServer } from './webhooks/server';
 import { stopPolling } from './utils/patreonPoller';
 import { initI18n } from './utils/i18n';
@@ -370,12 +371,19 @@ function registerEventHandlers() {
             } else if (commandName === 'link') {
                 const { handleLink } = await import('./commands/link');
                 await handleLink(interaction);
+            } else if (commandName === 'token') {
+                const { handleTokenCommand } = await import('./commands/token');
+                await handleTokenCommand(interaction);
+            } else if (commandName === 'trustedip') {
+                const { handleTrustedIpCommand } = await import('./commands/trustedip');
+                await handleTrustedIpCommand(interaction);
             }
 
         } catch (error: any) {
-            if (error.code === 10062) return; // Ignore overlapping interactions during deployment
+            if (error?.code === 10062) return; // Ignore overlapping interactions during deployment
 
-            logger.error(`Error handling command: ${interaction.commandName}`, error as Error);
+            const errObj = error instanceof Error ? error : new Error(redactSecrets(String(error)));
+            logger.error(`Error handling command: ${interaction.commandName}`, errObj);
 
             try {
                 if (interaction.replied || interaction.deferred) {
@@ -390,8 +398,9 @@ function registerEventHandlers() {
                     });
                 }
             } catch (replyErr: any) {
-                if (replyErr.code !== 10062) {
-                    logger.error('Failed to send fallback error message', replyErr as Error);
+                if (replyErr?.code !== 10062) {
+                    const replyErrObj = replyErr instanceof Error ? replyErr : new Error(redactSecrets(String(replyErr)));
+                    logger.error('Failed to send fallback error message', replyErrObj);
                 }
             }
         }

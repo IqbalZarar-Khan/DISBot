@@ -1,4 +1,5 @@
 import { SlashCommandBuilder } from 'discord.js';
+import { getTokenCommandBuilder } from './token';
 
 /**
  * Returns the slash command definitions as JSON-serializable objects.
@@ -305,6 +306,38 @@ export function getCommandData() {
                     .setName('identifier')
                     .setDescription('Your Patreon email, display name, or member ID')
                     .setRequired(true)
+            ),
+        getTokenCommandBuilder(),
+        new SlashCommandBuilder()
+            .setName('trustedip')
+            .setDescription('Manage trusted IP addresses and CIDR ranges for health/metrics endpoints (Root Admin only)')
+            .setDefaultMemberPermissions(0)
+            .addSubcommand(subcommand =>
+                subcommand
+                    .setName('add')
+                    .setDescription('Add a trusted IP address or CIDR range')
+                    .addStringOption(option =>
+                        option
+                            .setName('ip')
+                            .setDescription('IPv4, IPv6, or CIDR range (e.g. 203.0.113.5 or 10.0.0.0/24)')
+                            .setRequired(true)
+                    )
+            )
+            .addSubcommand(subcommand =>
+                subcommand
+                    .setName('remove')
+                    .setDescription('Remove a dynamic trusted IP address or CIDR range')
+                    .addStringOption(option =>
+                        option
+                            .setName('ip')
+                            .setDescription('IPv4, IPv6, or CIDR range to remove')
+                            .setRequired(true)
+                    )
+            )
+            .addSubcommand(subcommand =>
+                subcommand
+                    .setName('list')
+                    .setDescription('List dynamic trusted IPs, METRICS_ALLOWED_IPS, and TRUST_PROXY mode')
             ),
     ].map(command => command.toJSON());
 }
