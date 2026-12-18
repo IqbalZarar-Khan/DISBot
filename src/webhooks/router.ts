@@ -2,6 +2,7 @@ import { WebhookEventType } from '../database/schema';
 import { logger } from '../utils/logger';
 import { markWebhookProcessed } from '../database/webhookCache';
 import { recordWebhook } from '../commands/admin/status';
+import { observeWebhookProcessingDuration } from './metrics';
 
 /**
  * Event types this bot has a handler for. Exported so tooling (e.g. the
@@ -34,6 +35,7 @@ export async function routeWebhookEvent(
     payload: any,
     logId: number | null = null
 ): Promise<void> {
+    const startNs = process.hrtime.bigint();
     let announced = false;
     let notes: string | undefined;
 
@@ -123,6 +125,9 @@ export async function routeWebhookEvent(
         await markWebhookProcessed(logId, false, `Handler threw: ${(error as Error).message}`);
         recordWebhook(false); // ❌ increment webhook failure counter
         throw error;
+    } finally {
+        const durationSeconds = Number(process.hrtime.bigint() - startNs) / 1e9;
+        observeWebhookProcessingDuration(durationSeconds);
     }
 }
 
