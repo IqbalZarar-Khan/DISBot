@@ -37,8 +37,8 @@
 - **⚡ Hybrid Broadcast System**: Detects multi-tier releases and alerts all relevant channels simultaneously
 - **👥 Member Tracking**: Logs new pledges, upgrades, and departures to Supabase
 - **🔄 Automated Role Sync**: Auto-grants/revokes Discord roles based on Patreon tier changes
-- **📊 Web Analytics Dashboard**: JWT-gated Chart.js SPA with patron growth, tier distribution, and activity
-- **🔒 Zero-Trust Security**: HMAC webhook verification, Row-Level Security, whitelist-protected admin commands
+- **📊 Web Analytics & Observability Dashboard**: JWT-gated SPA with **Overview**, **Health**, and **Metrics** tabs (`/dashboard`, `/api/dashboard/overview`) featuring patron growth, tier distribution, live dependency checks, and Prometheus telemetry
+- **🔒 Zero-Trust Security**: HMAC webhook verification, SHA-256 hashed bot-managed API tokens (`/token`), dynamic trusted IP/CIDR allowlisting (`/trustedip`), proxy-aware IP resolution (`TRUST_PROXY`), Redis-backed auth lockout, Row-Level Security, and whitelist-protected admin commands
 - **💎 Dynamic Tier System**: Configurable via JSON or live-synced from the Patreon API
 - **🗄️ Graceful Degradation**: In-memory DB cache keeps the bot running if Supabase goes offline
 
@@ -88,7 +88,7 @@
 - **📊 Weekly Digest**: Every Sunday, DMs root admin a detailed community digest (total active, new joins, **paid joins with tier details**, cancellations, and tier changes)
 - **📦 Data Export**: `/admin export-data` generates CSV files of all patron data and DMs them to the admin
 - **🖥️ Server Monitoring**: `/admin server-stats` shows live CPU, memory, uptime, and PM2 info
-- **🛡️ Production Observability (BetterStack & Sentry)**: Enriched `/health` endpoint for BetterStack uptime alerts; optional `@sentry/node` integration for zero-PII error tracking
+- **🛡️ Production Observability (BetterStack, Prometheus & Sentry)**: Public minimal `GET /health` liveness probe for uptime monitors, authenticated `/health/details` & `/health/data` diagnostics, secured `/metrics` Prometheus scrape endpoint, and optional `@sentry/node` zero-PII error tracking
 - **🔍 In-Discord Debug Logs**: `/admin debug-logs` shows the last 50 X-Ray log entries without leaving Discord
 - **🕵️ Enhanced Diagnostics**: `/admin status` shows API latency, uptime, webhook stats, and tier detection accuracy
 - **🧪 Template Preview**: `/admin test-alert <tier> <template_type>` previews custom templates with sample data
@@ -133,12 +133,12 @@
 | [Home](docs/wiki/Home.md) | Index, 30-second overview, tech stack, repo orientation |
 | [Architecture](docs/wiki/Architecture.md) | Boot sequence, component diagram, graceful degradation |
 | [Diagrams](docs/wiki/Diagrams.md) | Mermaid graphs: system overview, webhook lifecycle, waterfall, data layers, module map |
-| [Configuration](docs/wiki/Configuration.md) | All env vars, `TIER_CONFIG`, `METRICS_TOKEN`, setup mode |
+| [Configuration](docs/wiki/Configuration.md) | All env vars, `TIER_CONFIG`, proxy/rate-limit/observability auth, setup mode |
 | [Webhook Pipeline](docs/wiki/Webhook-Pipeline.md) | Ingestion lifecycle: verify → log → filter → queue → route → replay |
 | [Tiers & Waterfall](docs/wiki/Tiers-and-Waterfall.md) | 5-layer tier detection cascade, ranks, waterfall mechanics, hybrid broadcast |
-| [Commands](docs/wiki/Commands.md) | All 18 `/admin` subcommands + `/link` reference |
+| [Commands](docs/wiki/Commands.md) | All `/admin` subcommands, `/token`, `/trustedip`, and `/link` reference |
 | [Database](docs/wiki/Database.md) | 7 tables, migrations, Supabase/SQLite adapters, batch writer |
-| [Monitoring](docs/wiki/Monitoring.md) | `/metrics` endpoint, analytics dashboard, diagnostics, replay tooling |
+| [Monitoring](docs/wiki/Monitoring.md) | `/health` probes, `/metrics`, `/token`, `/trustedip`, dashboard tabs, alerting |
 | [Deployment](docs/wiki/Deployment.md) | Runtime model, hosting targets, gotchas |
 | [Development](docs/wiki/Development.md) | Testing, conventions, extension points, i18n, known tech debt |
 
@@ -220,7 +220,19 @@ SUPABASE_KEY=your_supabase_anon_or_service_key
 # Rank: 100 = Highest priority, 0 = Free
 # cents: Optional pledge amount in cents for fallback tier detection
 TIER_CONFIG='[{"name":"Tier1","id":"TIER_ID_1","rank":100,"cents":2500},{"name":"Tier2","id":"TIER_ID_2","rank":75,"cents":1500}]'
+
+# Optional: Observability, Reverse Proxy & Rate Limiting
+# DEPLOY_REGION=us-east-1
+# TRUST_PROXY=loopback               # 'loopback' (default for nginx), hop count (e.g. '1' for Railway), or proxy CIDRs
+# CLOUDFLARE_PROXIED=false           # Set 'true' only when routed exclusively through Cloudflare
+# AUTH_RATE_LIMIT_MAX=10             # Failed auth attempts before temporary lockout
+# AUTH_RATE_LIMIT_WINDOW_SEC=300     # Sliding failure window (seconds)
+# AUTH_LOCKOUT_SEC=900               # Lockout duration (seconds, HTTP 429 + Retry-After)
+# HEALTH_TOKEN=                      # Optional static token (or use /token health in Discord)
+# METRICS_TOKEN=                     # Optional static token (or use /token metrics in Discord)
 ```
+
+> See [`.env.example`](.env.example) and [Configuration](docs/wiki/Configuration.md) for all optional variables (`METRICS_BASIC_AUTH`, `METRICS_ALLOWED_IPS`, `METRICS_ALLOW_PUBLIC`, `REDIS_URL`, `SENTRY_DSN`, etc.).
 
 ### Tier Configuration
 
@@ -300,9 +312,64 @@ All admin commands are restricted to the user specified in `ROOT_ADMIN_ID`.
 | `/admin poller <action>` | Start, stop, or check the Patreon post poller |
 | `/admin server-stats` | Live CPU, memory, uptime, and PM2 monitoring |
 | `/admin role-map <action>` | Toggle role sync (on/off/status) and map tiers to Discord roles |
-| `/admin dashboard` | Generate a time-limited JWT link to the web analytics dashboard |
+| `/admin dashboard` | Generate a time-limited JWT link to the web analytics & observability dashboard |
+| `/admin health` | Generate a 1-hour JWT link to the detailed health diagnostics UI (`/health/details`) |
 | `/admin error-log [severity] [count]` | View recent errors with cause/fix explanations, filter by severity |
+| `/token health` | Generate a new Bearer API token for `/health/details` and `/health/data` (invalidates previous) |
+| `/token metrics` | Generate a new Bearer API token for `/metrics` (invalidates previous) |
+| `/token revoke [scope]` | Immediately revoke active bot-managed API token(s) (`all`, `health`, or `metrics`) |
+| `/trustedip add <ip>` | Allow an IPv4, IPv6, or CIDR range for health/metrics access immediately (`0.0.0.0/0` & `::/0` rejected) |
+| `/trustedip remove <ip>` | Remove a dynamic trusted IP/CIDR entry immediately |
+| `/trustedip list` | View active dynamic trusted IPs, `METRICS_ALLOWED_IPS`, and `TRUST_PROXY` mode |
 | `/link <email_or_name>` | (User command) Link your Discord account to your Patreon membership |
+
+> 🔒 **Token & IP Security:** `/admin *`, `/token *`, and `/trustedip *` are **Root Admin only** (`ROOT_ADMIN_ID`) and always reply **ephemerally**. Bot-managed API tokens are shown **once** on creation and stored as **SHA-256 hashes** (never in plaintext); `/trustedip` mutations write an audit trail to the database and optionally notify `LOG_CHANNEL_ID`. Commands auto-sync on boot (MD5-fingerprinted) or manually via `npm run deploy-commands`.
+
+## 📡 Observability & Monitoring
+
+DISBot separates public liveness checks from authenticated telemetry so uptime monitors stay reliable without exposing internal metadata:
+
+### Uptime Monitors (BetterStack, Load Balancers & Docker)
+
+- **`GET /` and `GET /health` (Public):** Always return minimal JSON (`{"status":"ok"}` or `{"status":"degraded"}`) with zero internal details (no latencies, memory, version, checks, region, or HTML). Point BetterStack or Docker `HEALTHCHECK` here.
+- **`GET /health/details` & `GET /health/data` (Authenticated):** Full Health HTML UI and `{ payload, telemetry }` JSON (dependency checks, latencies, memory, `DEPLOY_REGION`, probe history). Fail closed (`401`) unless authenticated via `/token health` (`Authorization: Bearer <token>`), `/admin health` (1h JWT), `HEALTH_TOKEN` / `METRICS_TOKEN`, or a `/trustedip` allowlist match.
+
+### Prometheus (`/metrics`)
+
+Generate a scoped token with `/token metrics` in Discord (or set `METRICS_TOKEN` / `METRICS_BASIC_AUTH` in `.env`), then configure Prometheus with `authorization`:
+
+```yaml
+scrape_configs:
+  - job_name: disbot
+    scrape_interval: 30s
+    authorization:
+      type: Bearer
+      credentials: "<token-from-/token-metrics>"
+    static_configs:
+      - targets: ["your-host"]
+```
+
+When neither `METRICS_TOKEN`, `METRICS_BASIC_AUTH`, nor a bot-managed `metrics` token is active (and `METRICS_ALLOW_PUBLIC` is not `true`), `/metrics` defaults to **loopback-only** (`127.0.0.1`, `::1`, `::ffff:127.0.0.1`) plus any `/trustedip` or `METRICS_ALLOWED_IPS` entries (`403` otherwise). Once an active token or Basic auth credential is configured, wrong or missing tokens receive `401` even from loopback unless the IP is in `/trustedip`.
+
+### Dashboard Tabs & Combined Overview API
+
+Run `/admin dashboard` to open `/dashboard`, which now includes three tabs:
+- **Overview**: Patron totals, growth chart, tier distribution, and recent members.
+- **Health**: Live dependency status (`discord_gateway`, `patreon_api`, `postgres`, `redis_cache`), latency percentiles, probe log, and recent errors.
+- **Metrics**: Webhook/tier-detection stats, queue depth, latency histogram buckets, Discord API error/429 counters, and copyable raw Prometheus exposition text.
+
+External dashboards or SPAs can query `GET /api/dashboard/overview` (as well as `/dashboard/data/overview` and `/dashboard/data/system`) with `Authorization: Bearer <dashboard-jwt>` (`Cache-Control: no-store`). `/dashboard?token=<jwt>` never embeds the raw JWT in rendered HTML.
+
+### Trusted IPs, Proxy Trust & Auth Rate Limiting
+
+- **Trusted IPs (`/trustedip`)**: Manage IPv4, IPv6, and CIDR allowlists (e.g. `203.0.113.0/24`) dynamically without restarting. Wildcard CIDRs (`0.0.0.0/0` and `::/0`) are rejected.
+- **`TRUST_PROXY`**: Controls Fastify `X-Forwarded-For` resolution to prevent IP spoofing:
+  - `loopback` *(default)* — safe behind local nginx / Caddy (`127.0.0.1` / `::1`).
+  - Hop count (e.g. `1`) or comma-separated proxy CIDRs — recommended for Railway, Render, or external load balancers.
+  - `CLOUDFLARE_PROXIED=true` — honors `CF-Connecting-IP` only when traffic comes exclusively through Cloudflare (ignored when `false`).
+- **Auth Rate Limiting**: Repeated failed auth attempts per client IP across `/health/details`, `/health/data`, `/metrics`, `/dashboard*`, and `/api/dashboard/overview` trigger HTTP `429 Too Many Requests` with a `Retry-After` header (Redis-backed with bounded in-memory fallback). Configured via `AUTH_RATE_LIMIT_MAX` (`10`), `AUTH_RATE_LIMIT_WINDOW_SEC` (`300`), and `AUTH_LOCKOUT_SEC` (`900`).
+
+See [Monitoring](docs/wiki/Monitoring.md) and [Configuration](docs/wiki/Configuration.md) for Prometheus alert rules and full details.
 
 ## 🔄 How It Works
 
@@ -385,6 +452,10 @@ Customize all bot messages using the `/admin set-message` command:
 
 ```
 src/
+├── auth/               # API tokens, trusted IPs, proxy IP resolution & rate limiting
+│   ├── tokenManager.ts # SHA-256 hashed /token store (Redis + bot_config)
+│   ├── trustedIps.ts   # Dynamic IP/CIDR allowlist + TRUST_PROXY config
+│   └── rateLimiter.ts  # Per-IP auth-failure lockout (Redis + memory fallback)
 ├── commands/           # Slash command handlers
 │   ├── admin/         # Admin-only commands
 │   │   ├── handler.ts        # Command router
@@ -404,7 +475,10 @@ src/
 │   │   ├── server-stats.ts   # Server monitoring
 │   │   ├── role-map.ts       # Discord role sync management
 │   │   ├── dashboard-cmd.ts  # JWT dashboard link generator
+│   │   ├── health-cmd.ts     # JWT detailed health link generator
 │   │   └── error-log.ts      # Severity-classified error viewer
+│   ├── token.ts              # /token health|metrics|revoke handler
+│   ├── trustedip.ts          # /trustedip add|remove|list handler
 │   ├── link.ts               # /link — user self-links Discord↔Patreon
 │   ├── commandData.ts        # Shared command definitions
 │   └── deploy-commands.ts
@@ -451,7 +525,10 @@ src/
 │   │   ├── posts-publish.ts     # + chapter formatting
 │   │   ├── posts-update.ts
 │   │   └── posts-delete.ts
-│   ├── dashboard.ts  # Chart.js analytics SPA (JWT-gated)
+│   ├── dashboard.ts  # Analytics, Health & Metrics SPA + /api/dashboard/overview (JWT-gated)
+│   ├── dashboardOverview.ts # In-process /health & /metrics telemetry aggregator
+│   ├── health.ts     # Public /health liveness + authenticated /health/details & /health/data
+│   ├── metrics.ts    # Prometheus /metrics endpoint + latency/API counters
 │   ├── router.ts     # Centralized webhook event router
 │   ├── server.ts     # Fastify server + OAuth routes + ghost filter
 │   ├── wizard.ts     # Cloud setup wizard plugin

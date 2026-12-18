@@ -30,11 +30,23 @@ All configuration is environment-based (`.env` locally; platform env vars in the
 | `WEBHOOK_SECRET` | ✅ | Patreon webhook signing secret (HMAC-MD5 verification) and JWT signing key for `/dashboard` & detailed health endpoints |
 | `WEBHOOK_PORT` | — | HTTP port; overridden by platform `PORT`. Default 3000 |
 | `PUBLIC_URL` | — | Public base URL for OAuth redirects, `/admin dashboard`, and `/admin health` links |
-| `METRICS_TOKEN` | — | Bearer/`?token=` secret for `/metrics` (`401` on failure). Also used as fallback token for `/health/details` and `/health/data` when `HEALTH_TOKEN` is unset |
+| `METRICS_TOKEN` | — | Static Bearer/`?token=` secret for `/metrics` (`401` on failure). Also used as fallback token for `/health/details` and `/health/data` when `HEALTH_TOKEN` is unset. For runtime-rotatable tokens without restarts, use `/token metrics` |
 | `METRICS_BASIC_AUTH` | — | `username:password` for HTTP Basic Auth on `/metrics` (`401` with `WWW-Authenticate: Basic` on failure) |
-| `METRICS_ALLOWED_IPS` | — | Comma-separated IP allowlist for `/metrics` (normalizes `::ffff:` IPv4-mapped IPv6; `403` on mismatch). Defaults to loopback (`127.0.0.1`, `::1`, `::ffff:127.0.0.1`) when neither `METRICS_TOKEN` nor `METRICS_BASIC_AUTH` is set |
-| `METRICS_ALLOW_PUBLIC` | — | Set to `true` to allow unauthenticated public access to `/metrics` when neither `METRICS_TOKEN`, `METRICS_BASIC_AUTH`, nor `METRICS_ALLOWED_IPS` is configured |
-| `HEALTH_TOKEN` | — | Token for authenticated health endpoints (`/health/details` and `/health/data`) via `Authorization: Bearer <token>` or `?token=<token>`. Falls back to `METRICS_TOKEN` or a `WEBHOOK_SECRET`-signed JWT (`type: 'dashboard'` or `'health'`); fails closed (`401`) if none are set |
+| `METRICS_ALLOWED_IPS` | — | Comma-separated IP/CIDR allowlist for `/metrics` (normalizes `::ffff:` IPv4-mapped IPv6; `403` on mismatch). Defaults to loopback (`127.0.0.1`, `::1`, `::ffff:127.0.0.1`) when no token/basic auth is active. Runtime entries can also be managed via `/trustedip` |
+| `METRICS_ALLOW_PUBLIC` | — | Set to `true` to allow unauthenticated public access to `/metrics` when neither `METRICS_TOKEN`, `METRICS_BASIC_AUTH`, `/token metrics`, nor `METRICS_ALLOWED_IPS` is configured |
+| `HEALTH_TOKEN` | — | Static token for authenticated health endpoints (`/health/details` and `/health/data`) via `Authorization: Bearer <token>` or `?token=<token>`. Also accepts `/token health` tokens, `METRICS_TOKEN` fallback, `/trustedip` allowlisted IPs, or a `WEBHOOK_SECRET`-signed JWT (`type: 'dashboard'` or `'health'`); fails closed (`401`) otherwise |
+
+### Reverse Proxy & Auth Rate Limiting
+
+| Variable | Required | Purpose |
+|---|---|---|
+| `TRUST_PROXY` | — | Fastify `trustProxy` setting for `X-Forwarded-For` resolution. Defaults to `loopback` (safe for nginx/Caddy on localhost; prevents external `X-Forwarded-For` spoofing). Use hop count (e.g. `1` for Railway/Render), comma-separated proxy IPs/CIDRs, `linklocal`, `uniquelocal`, `false`, or `true` |
+| `CLOUDFLARE_PROXIED` | — | Set to `true` **only** when traffic is routed exclusively through Cloudflare so `CF-Connecting-IP` is used for client IP resolution (`false` by default — header ignored) |
+| `AUTH_RATE_LIMIT_MAX` | — | Failed auth attempts per client IP before temporary lockout across `/health/details`, `/health/data`, `/metrics`, `/dashboard*`, and `/api/dashboard/overview` (default `10`) |
+| `AUTH_RATE_LIMIT_WINDOW_SEC` | — | Sliding failure count window in seconds (default `300`) |
+| `AUTH_LOCKOUT_SEC` | — | Lockout duration in seconds returning HTTP `429 Too Many Requests` + `Retry-After` (default `900`; Redis-backed with bounded in-memory fallback) |
+
+> **Runtime Token & Trusted IP Management:** In addition to static env vars, Root Admins can manage scoped Bearer tokens via `/token <health|metrics|revoke>` (persisted as SHA-256 hashes in `bot_config` + Redis) and IPv4/IPv6/CIDR allowlists via `/trustedip <add|remove|list>` (rejects `0.0.0.0/0` & `::/0`; audit-logged in `bot_config`). See [Commands](Commands.md) and [Monitoring](Monitoring.md).
 
 ### Observability & Tunnels
 

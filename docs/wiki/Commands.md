@@ -1,9 +1,11 @@
 # Commands
 
-All admin commands are subcommands of `/admin`, gated by `checkAdminPermission`
-(`ROOT_ADMIN_ID` only) and default to ephemeral replies. Definitions live in
-`src/commands/commandData.ts`; routing in `src/commands/admin/handler.ts`. Commands
-auto-deploy on `ClientReady`, so a restart picks up changes.
+All admin commands (`/admin`, `/token`, `/trustedip`) are gated by `checkAdminPermission`
+(`ROOT_ADMIN_ID` only, `setDefaultMemberPermissions(0)`, `setDMPermission(false)`) and default
+to ephemeral replies. Definitions live in `src/commands/commandData.ts` (and `src/commands/token.ts`);
+routing lives in `src/commands/admin/handler.ts` and `src/index.ts`. Commands auto-sync on
+`ClientReady` (MD5-fingerprinted to skip redundant Discord API calls), or manually via
+`npm run deploy-commands`.
 
 ## `/admin` subcommands
 
@@ -49,6 +51,31 @@ Actions: `view` (last 25 rows), `replay` (one row by `log_id`),
 | `/admin test-alert <tier_name> [template_type]` | Send a test announcement to a tier channel |
 | `/admin poller <start|stop|status>` | Control the optional Patreon post poller (catches silent tier changes) |
 | `/admin role-map <action> [tier_name] [role]` | Manage role sync: enable/disable, status, map tier→role |
+
+## `/token` (Root Admin Only)
+
+Manage bot-generated Bearer API tokens (`src/commands/token.ts`, `src/auth/tokenManager.ts`).
+Plaintext tokens are shown **once** in an ephemeral embed and persisted only as **SHA-256 hashes**
+in `bot_config` (`disbot_api_tokens`) and Redis (`disbot:api_tokens:state`), never logged or stored in plaintext.
+
+| Command | Purpose |
+|---|---|
+| `/token health` | Generate a scoped Bearer token (`disbot_ht_...`) for `/health/details` and `/health/data` (immediately invalidates any previous `health` token) |
+| `/token metrics` | Generate a scoped Bearer token (`disbot_mt_...`) for `/metrics` (immediately invalidates any previous `metrics` token) |
+| `/token revoke [scope]` | Immediately revoke active API token(s) across memory, Redis, and `bot_config` (`scope`: `all` [default], `health`, or `metrics`) |
+
+## `/trustedip` (Root Admin Only)
+
+Manage dynamic trusted IPv4, IPv6, and CIDR allowlists for `/health/details`, `/health/data`, and `/metrics`
+without restarting (`src/commands/trustedip.ts`, `src/auth/trustedIps.ts`). Changes take effect
+immediately and record an audit trail in `bot_config` (`disbot_trusted_ips_audit`, capped at 50 entries)
+plus an optional `LOG_CHANNEL_ID` Discord embed.
+
+| Command | Purpose |
+|---|---|
+| `/trustedip add <ip>` | Add an IPv4, IPv6, or CIDR range (e.g. `203.0.113.0/24`). Wildcard CIDRs (`0.0.0.0/0` and `::/0`) are rejected |
+| `/trustedip remove <ip>` | Remove a dynamic trusted IP or CIDR entry (entries set in `METRICS_ALLOWED_IPS` require updating env vars) |
+| `/trustedip list` | List dynamic entries, `METRICS_ALLOWED_IPS`, effective allowlist count, and active `TRUST_PROXY` / `CLOUDFLARE_PROXIED` mode |
 
 ## `/link`
 

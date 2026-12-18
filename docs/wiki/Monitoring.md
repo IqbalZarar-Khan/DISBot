@@ -6,11 +6,12 @@ Everything an operator needs to keep an eye on a running DISBot.
 
 | Endpoint | Auth | Purpose |
 |---|---|---|
-| `GET /` and `GET /health` | none | Minimal public liveness probe (`{"status":"ok"}` or `{"status":"degraded"}`) — used by Docker healthcheck, load balancers, and uptime monitors |
-| `GET /health/details` | `HEALTH_TOKEN` / `METRICS_TOKEN` / JWT (`/admin health`) | Detailed Health UI (HTML) with dependency checks, latencies, memory, and probe history |
-| `GET /health/data` | `HEALTH_TOKEN` / `METRICS_TOKEN` / JWT (`/admin health`) | Detailed health JSON (`{ payload, telemetry }`) backing `/health/details` |
-| `GET /metrics` | Loopback by default; `METRICS_TOKEN` / `METRICS_BASIC_AUTH` / `METRICS_ALLOWED_IPS` | Prometheus text format |
-| `GET /dashboard` | JWT (generated via `/admin dashboard`) | Chart.js analytics SPA |
+| `GET /` and `GET /health` | none | Minimal public liveness probe (`{"status":"ok"}` or `{"status":"degraded"}`) — used by Docker healthcheck, load balancers, and uptime monitors (e.g. BetterStack) |
+| `GET /health/details` | `/token health` / `/trustedip` / `HEALTH_TOKEN` / `METRICS_TOKEN` / JWT (`/admin health`) | Detailed Health UI (HTML) with dependency checks, latencies, memory, and probe history |
+| `GET /health/data` | `/token health` / `/trustedip` / `HEALTH_TOKEN` / `METRICS_TOKEN` / JWT (`/admin health`) | Detailed health JSON (`{ payload, telemetry }`) backing `/health/details` |
+| `GET /metrics` | Loopback by default; `/token metrics` / `/trustedip` / `METRICS_TOKEN` / `METRICS_BASIC_AUTH` / `METRICS_ALLOWED_IPS` | Prometheus text format |
+| `GET /dashboard` | JWT (`/admin dashboard`) via `?token=` or `Authorization: Bearer` | Analytics, Health & Metrics SPA (raw JWT never reflected in HTML) |
+| `GET /api/dashboard/overview` | JWT (`/admin dashboard`) via `Authorization: Bearer` or `?token=` | Combined patron analytics + `/health` + `/metrics` JSON + Prometheus text (`1:1` parity) |
 | `GET /setup` | `SETUP_TOKEN` / `DISCORD_TOKEN` | Cloud setup wizard (locked once completed) |
 | `GET /oauth/start` → `/oauth/redirect` | none | Patreon OAuth flow; saves tokens to DB |
 
@@ -33,8 +34,8 @@ curl https://your-host/health
 
 - **`GET /health/details`** serves the interactive Health HTML UI (which fetches live telemetry from `/health/data`).
 - **`GET /health/data`** returns `{ payload, telemetry }` JSON including dependency checks (`discord_gateway`, `patreon_api`, `postgres`, `redis_cache`), latencies, memory usage, app version, uptime, deployment `region`, latency percentiles (`1h` / `6h` / `24h`), and recent probe history.
-- **Auth (fail-closed):** Pass a token via `Authorization: Bearer <token>` or `?token=<token>`. Tokens are validated against `HEALTH_TOKEN` (if set; falls back to `METRICS_TOKEN` if `HEALTH_TOKEN` is unset) or a JWT signed with `WEBHOOK_SECRET` (`type: 'dashboard'` or `'health'`). Requests return `401` if unauthenticated or if none of these secrets are configured.
-- **In-Discord Link Generation (`/admin health`):** Root admins can run `/admin health` in Discord to generate an ephemeral, 1-hour JWT link (`type: 'health'`, signed with `WEBHOOK_SECRET`) to `${PUBLIC_URL}/health/details?token=<jwt>` (falls back to `http://localhost:<WEBHOOK_PORT>` when `PUBLIC_URL` is unset).
+- **Auth (fail-closed):** Requests succeed if the resolved client IP matches an explicit `/trustedip` entry, or when a valid token is provided via `Authorization: Bearer <token>` or `?token=<token>`. Tokens are validated against bot-generated `/token health` tokens (`disbot_ht_...`, SHA-256 hashed), `HEALTH_TOKEN` (falling back to `METRICS_TOKEN` if `HEALTH_TOKEN` is unset), or a JWT signed with `WEBHOOK_SECRET` (`type: 'dashboard'` or `'health'`). Requests return `401` if unauthenticated (or `429` after repeated auth failures).
+- **In-Discord Token & Link Generation:** Run `/token health` for a long-lived Bearer API token (for monitors/scripts) or `/admin health` for an ephemeral 1-hour JWT link (`type: 'health'`, signed with `WEBHOOK_SECRET`) to `${PUBLIC_URL}/health/details?token=<jwt>` (falling back to `http://localhost:<WEBHOOK_PORT>` when `PUBLIC_URL` is unset).
 - **Region:** Reads `DEPLOY_REGION` → `REGION` → `AWS_REGION` → `AWS_DEFAULT_REGION` → `RAILWAY_REGION` → `RENDER_REGION` → `FLY_REGION`, falling back to `unconfigured` when unset.
 
 ```bash
@@ -65,18 +66,20 @@ Prometheus exposition format, no extra dependencies. Exposes:
 
 > **Lifetime vs. process-scoped counters:** `disbot_webhooks_*`, `disbot_tier_detection_*`, and `disbot_last_webhook_timestamp_seconds` reflect **lifetime persisted totals** loaded from the database on startup (see [Database](Database.md#persistence-of-counters)), so they do **not** reset to `0` on process restart. `disbot_webhook_processing_duration_seconds`, `disbot_discord_api_errors_total`, and `disbot_discord_rate_limits_total` are in-memory and reset when the process restarts (`process_start_time_seconds`).
 
-### Access Control & Auth
+### Access Control, Trusted IPs & Rate Limiting
 
 `/metrics` is restricted by default so internal telemetry is not openly exposed on public hosts:
 
-- **Default loopback-only mode:** When neither `METRICS_TOKEN` nor `METRICS_BASIC_AUTH` is set (and `METRICS_ALLOW_PUBLIC` is not `true`), `/metrics` only accepts requests from `METRICS_ALLOWED_IPS`, which defaults to loopback addresses (`127.0.0.1`, `::1`, `::ffff:127.0.0.1`). Requests from any other IP receive HTTP `403`.
-- **IP allowlist (`METRICS_ALLOWED_IPS`):** Comma-separated list of permitted client IPs (IPv4-mapped IPv6 `::ffff:` prefixes are normalized). When configured, requests from unlisted IPs receive `403`.
-- **Bearer / Query Token (`METRICS_TOKEN`):** Timing-safe check accepting `Authorization: Bearer <token>` or `?token=<token>`. Unauthenticated requests receive HTTP `401`.
-- **HTTP Basic Auth (`METRICS_BASIC_AUTH`):** Set to `username:password` for timing-safe HTTP Basic Auth. Unauthenticated requests receive HTTP `401` with `WWW-Authenticate: Basic`.
-- **Public override (`METRICS_ALLOW_PUBLIC=true`):** Allows unauthenticated public access when neither `METRICS_TOKEN`, `METRICS_BASIC_AUTH`, nor `METRICS_ALLOWED_IPS` is set (intended only for trusted private networks).
+- **Dynamic Trusted IPs (`/trustedip`):** Root admins can run `/trustedip add <ip|cidr>` (IPv4, IPv6, or CIDR; `0.0.0.0/0` & `::/0` rejected), `/trustedip remove <ip|cidr>`, and `/trustedip list` in Discord for immediate, zero-restart allowlist updates across `/metrics`, `/health/details`, and `/health/data` (audit-logged in `bot_config`).
+- **Bot-Managed Bearer Token (`/token metrics`):** Generates a high-entropy `disbot_mt_...` token (shown once, stored as SHA-256 hash). Regenerating immediately invalidates the old token; `/token revoke` revokes immediately.
+- **Static Token / Basic Auth (`METRICS_TOKEN` / `METRICS_BASIC_AUTH`):** Timing-safe `Authorization: Bearer <token>` (or `?token=`) and `username:password` Basic Auth (`401` + `WWW-Authenticate: Basic`). When any token (env or `/token metrics`) or Basic Auth is active, unauthenticated or wrong-token requests receive `401` **even from loopback** unless the client IP is in `/trustedip`.
+- **Env IP Allowlist (`METRICS_ALLOWED_IPS`):** Comma-separated list of permitted client IPs/CIDRs (normalizes `::ffff:` prefixes). Requests from unlisted IPs receive `403` (unless matched by `/trustedip`).
+- **Default loopback-only mode:** When no token, Basic Auth, or `METRICS_ALLOWED_IPS` is configured (and `METRICS_ALLOW_PUBLIC` is not `true`), `/metrics` allows only loopback (`127.0.0.1`, `::1`, `::ffff:127.0.0.1`) and `/trustedip` entries (`403` otherwise).
+- **Proxy IP Resolution (`TRUST_PROXY` & `CLOUDFLARE_PROXIED`):** Defaults to `TRUST_PROXY=loopback` (safe behind local nginx/Caddy; blocks external `X-Forwarded-For` spoofing). Set `TRUST_PROXY=1` (or proxy CIDRs) behind Railway/cloud proxies, and `CLOUDFLARE_PROXIED=true` only when traffic comes exclusively through Cloudflare (`CF-Connecting-IP`).
+- **Auth-Failure Rate Limiting:** Repeated failed auth attempts per IP across `/health/details`, `/health/data`, `/metrics`, `/dashboard*`, and `/api/dashboard/overview` return HTTP `429 Too Many Requests` with `Retry-After` and `Cache-Control: no-store` (`AUTH_RATE_LIMIT_MAX=10`, `AUTH_RATE_LIMIT_WINDOW_SEC=300`, `AUTH_LOCKOUT_SEC=900`). Public `GET /` and `GET /health` are unaffected.
 
 ```bash
-# Scrape with Bearer token
+# Scrape with Bearer token (from /token metrics or METRICS_TOKEN)
 curl -H "Authorization: Bearer $METRICS_TOKEN" https://your-host/metrics
 
 # Scrape with HTTP Basic Auth
@@ -84,16 +87,25 @@ curl -u "$METRICS_BASIC_AUTH" https://your-host/metrics
 ```
 
 ```yaml
-# Example Prometheus scrape_config (Bearer token)
+# Example Prometheus scrape_config (Bearer token via /token metrics or METRICS_TOKEN)
 scrape_configs:
   - job_name: disbot
     scrape_interval: 30s
     authorization:
       type: Bearer
-      credentials: "<METRICS_TOKEN>"
+      credentials: "<token-from-/token-metrics>"
     static_configs:
       - targets: ["your-host"]
 ```
+
+## Dashboard Overview, Health & Metrics Tabs
+
+Run `/admin dashboard` to generate an ephemeral 1-hour JWT (`type: 'dashboard'`) for `/dashboard`:
+
+- **Overview tab (`#tab-btn-overview`):** Patron totals, growth chart (`7d` / `30d` / `90d`), tier distribution, and recent members.
+- **Health tab (`#tab-btn-health`):** Live dependency checks (`discord_gateway`, `patreon_api`, `postgres`, `redis_cache`), latency percentiles, probe history, and recent error log summary.
+- **Metrics tab (`#tab-btn-metrics`):** Webhook & tier-detection counters, BullMQ queue depth, processing duration histogram buckets, Discord API error/429 counters, auto-refresh toggle, and copyable raw Prometheus exposition text.
+- **Shared JSON API (`GET /api/dashboard/overview`, `/dashboard/data/overview`, `/dashboard/data/system`):** Accept `Authorization: Bearer <dashboard-jwt>` (or `?token=`) with `Cache-Control: no-store`. Powered in-process by `getDashboardOverviewData()` (`src/webhooks/dashboardOverview.ts`) so dashboard fields and Prometheus numbers match `/health/data` and `/metrics` 1:1. `/dashboard?token=<jwt>` never embeds the raw JWT in the HTML response.
 
 ## Alerting (Prometheus & Grafana)
 
@@ -143,6 +155,9 @@ groups:
 
 ## In-Discord Tooling
 
+- **`/token <health|metrics|revoke>`** — generates SHA-256 hashed Bearer API tokens for `/health/*` or `/metrics` (shown once, invalidating previous tokens for that scope), or revokes them immediately.
+- **`/trustedip <add|remove|list>`** — manages dynamic IPv4, IPv6, and CIDR allowlists (rejects `0.0.0.0/0` & `::/0`) and inspects `TRUST_PROXY` / `CLOUDFLARE_PROXIED` status.
+- **`/admin dashboard`** — generates an ephemeral, 1-hour JWT link (`type: 'dashboard'`) to the Overview / Health / Metrics dashboard (`/dashboard`).
 - **`/admin health`** — generates an ephemeral, 1-hour JWT link (`type: 'health'`, signed with `WEBHOOK_SECRET`) to `/health/details?token=...` for viewing live health telemetry without sharing static tokens.
 - **`/admin status`** — Patreon API health (cached 60s), DB health, uptime, webhook + tier
   detection rates, recent errors, tier mappings.
