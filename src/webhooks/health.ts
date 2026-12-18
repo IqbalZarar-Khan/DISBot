@@ -1,6 +1,8 @@
 import { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
+import jwt from 'jsonwebtoken';
 import { config } from '../config';
 import { isRedisConnected, getRedis } from '../database/redis';
 
@@ -98,14 +100,21 @@ function getAppVersion(): string {
     return cachedVersion;
 }
 
-function getRegionName(): string {
-    return (
-        process.env.RAILWAY_REGION ||
-        process.env.RENDER_REGION ||
-        process.env.FLY_REGION ||
-        process.env.REGION ||
-        'local'
-    );
+export function getRegionName(): string {
+    const candidates = [
+        process.env.DEPLOY_REGION,
+        process.env.REGION,
+        process.env.AWS_REGION,
+        process.env.AWS_DEFAULT_REGION,
+        process.env.RAILWAY_REGION,
+        process.env.RENDER_REGION,
+        process.env.FLY_REGION,
+    ];
+    for (const val of candidates) {
+        const trimmed = val?.trim();
+        if (trimmed) return trimmed;
+    }
+    return 'unconfigured';
 }
 
 function formatClockTime(tsMs: number): string {
@@ -506,28 +515,138 @@ function prefersHtml(request: FastifyRequest): boolean {
     return true;
 }
 
+export interface PublicHealthPayload {
+    status: 'ok' | 'degraded';
+}
+
+function timingSafeEqualStr(a: string, b: string): boolean {
+    const hashA = crypto.createHash('sha256').update(a).digest();
+    const hashB = crypto.createHash('sha256').update(b).digest();
+    return crypto.timingSafeEqual(hashA, hashB);
+}
+
+function extractHealthToken(request: FastifyRequest): string {
+    const authHeader = request.headers['authorization'];
+    if (typeof authHeader === 'string') {
+        const match = authHeader.match(/^Bearer\s+(.+)$/i);
+        if (match && match[1]) {
+            return match[1].trim();
+        }
+    }
+    const query = (request.query || {}) as Record<string, unknown>;
+    if (typeof query.token === 'string' && query.token.trim()) {
+        return query.token.trim();
+    }
+    return '';
+}
+
 /**
- * Register /, /health, and /health/data routes on Fastify.
+ * Verify authentication for detailed health endpoints (/health/details, /health/data).
+ * Fails closed (returns false) unless a valid token or JWT is provided and configured.
+ */
+export function verifyHealthAuthToken(token: string): boolean {
+    if (!token) return false;
+
+    const configuredToken = (
+        process.env.HEALTH_TOKEN ||
+        process.env.METRICS_TOKEN ||
+        ''
+    ).trim();
+
+    if (configuredToken && timingSafeEqualStr(token, configuredToken)) {
+        return true;
+    }
+
+    const jwtSecret = (config.webhookSecret || process.env.WEBHOOK_SECRET || '').trim();
+    if (jwtSecret) {
+        try {
+            const payload = jwt.verify(token, jwtSecret) as { type?: string };
+            if (payload && (payload.type === 'dashboard' || payload.type === 'health')) {
+                return true;
+            }
+        } catch {
+            // Invalid or expired JWT
+        }
+    }
+
+    return false;
+}
+
+export function isHealthAuthorized(request: FastifyRequest): boolean {
+    const token = extractHealthToken(request);
+    return verifyHealthAuthToken(token);
+}
+
+export async function getPublicHealthStatus(
+    deps: HealthCheckDependencies = {},
+    options: { recordProbe?: boolean; endpoint?: string } = {}
+): Promise<PublicHealthPayload> {
+    const startMs = Date.now();
+    const checkDb = deps.checkDatabase || defaultCheckDatabase;
+    const dbRes = await checkDb().catch(() => ({ connected: false, configured: true, latencyMs: null }));
+    const status: 'ok' | 'degraded' =
+        dbRes.configured && !dbRes.connected ? 'degraded' : 'ok';
+
+    if (options.recordProbe) {
+        const nowMs = Date.now();
+        const elapsedMs = Math.max(1, nowMs - startMs);
+        probeHistory.push({
+            ts: formatClockTime(nowMs),
+            timestampMs: nowMs,
+            endpoint: options.endpoint || 'GET /health',
+            code: '200 OK',
+            statusCode: 200,
+            latencyMs: elapsedMs,
+            region: getRegionName(),
+        });
+        if (probeHistory.length > MAX_PROBE_HISTORY) {
+            probeHistory = probeHistory.slice(-MAX_PROBE_HISTORY);
+        }
+    }
+
+    return { status };
+}
+
+function sendHealthUnauthorized(
+    request: FastifyRequest,
+    reply: FastifyReply,
+    preferHtmlResponse: boolean
+): FastifyReply {
+    if (preferHtmlResponse && prefersHtml(request)) {
+        return reply.code(401).type('text/html; charset=utf-8').send(`<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><title>401 Unauthorized</title></head><body style="background:#0E0D15;color:#E5E0EC;font-family:'Instrument Sans',system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center;background:#1C1B23;border:1px solid #35343D;border-radius:12px;padding:2rem 2.5rem;max-width:420px"><h1 style="color:#FFB4AB;margin:0 0 0.75rem 0;font-size:1.35rem">Access Denied</h1><p style="color:#C9C4D6;margin:0">Valid authentication is required to view health diagnostics.</p></div></body></html>`);
+    }
+    return reply.code(401).send({ error: 'Unauthorized' });
+}
+
+/**
+ * Register public (/, /health) and authenticated (/health/details, /health/data) routes on Fastify.
  */
 export function registerHealthRoutes(
     fastify: FastifyInstance,
     deps: HealthCheckDependencies = {}
 ): void {
     fastify.get('/', async (_request: FastifyRequest, reply: FastifyReply) => {
-        const payload = await getHealthPayload(deps, { recordProbe: false });
+        const payload = await getPublicHealthStatus(deps, { recordProbe: false });
         return reply.send(payload);
     });
 
-    fastify.get('/health', async (request: FastifyRequest, reply: FastifyReply) => {
-        if (prefersHtml(request)) {
-            return reply.type('text/html; charset=utf-8').send(getHealthHTML());
+    fastify.get('/health', async (_request: FastifyRequest, reply: FastifyReply) => {
+        const payload = await getPublicHealthStatus(deps, { recordProbe: true, endpoint: 'GET /health' });
+        return reply.send(payload);
+    });
+
+    fastify.get('/health/details', async (request: FastifyRequest, reply: FastifyReply) => {
+        if (!isHealthAuthorized(request)) {
+            return sendHealthUnauthorized(request, reply, true);
         }
-        const payload = await getHealthPayload(deps, { recordProbe: true, endpoint: 'GET /health' });
-        return reply.send(payload);
+        return reply.type('text/html; charset=utf-8').send(getHealthHTML());
     });
 
-    fastify.get('/health/data', async (_request: FastifyRequest, reply: FastifyReply) => {
-        const payload = await getHealthPayload(deps, { recordProbe: true, endpoint: 'GET /health' });
+    fastify.get('/health/data', async (request: FastifyRequest, reply: FastifyReply) => {
+        if (!isHealthAuthorized(request)) {
+            return sendHealthUnauthorized(request, reply, false);
+        }
+        const payload = await getHealthPayload(deps, { recordProbe: true, endpoint: 'GET /health/data' });
         const telemetry = getHealthTelemetry(payload);
         return reply.send({ payload, telemetry });
     });
@@ -772,7 +891,7 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
               <span class="material-symbols-outlined text-headline-md text-primary" aria-hidden="true">dns</span>
               <h2 data-design-text-token="headline-md" class="font-headline text-headline-md text-on-surface">Service Dependencies</h2>
             </div>
-            <span id="env-meta" data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-variant">v1.0.0 · local</span>
+            <span id="env-meta" data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-variant">v1.0.0 · —</span>
           </header>
 
           <div id="dependencies-list" class="flex-1 flex flex-col gap-gutter-sm">
@@ -819,12 +938,12 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
       <!-- Endpoint Payload & Recent Probes -->
       <section aria-label="Endpoint payload and probe history" class="grid grid-cols-1 lg:grid-cols-12 gap-gutter-md items-stretch">
 
-        <!-- Left: Live /health JSON Payload -->
+        <!-- Left: Live /health/data JSON Payload -->
         <article data-component-id="card-payload" data-component-type="card" data-component-variant="action" class="lg:col-span-5 h-full rounded-md bg-surface-container-low border border-outline-variant p-gutter-lg flex flex-col gap-gutter-md">
           <header class="flex flex-wrap items-center justify-between gap-gutter-sm">
             <div class="flex items-center gap-gutter-sm">
               <span class="material-symbols-outlined text-headline-md text-primary" aria-hidden="true">terminal</span>
-              <h2 data-design-text-token="headline-md" class="font-headline text-headline-md text-on-surface">GET /health</h2>
+              <h2 data-design-text-token="headline-md" class="font-headline text-headline-md text-on-surface">GET /health/data</h2>
             </div>
             <button id="copy-json-btn" data-component-id="button-with-icon" data-component-type="button" data-component-variant="with-icon" type="button" class="inline-flex items-center justify-center gap-gutter-xs rounded bg-surface-container-high text-on-surface border border-outline-variant px-gutter-sm py-gutter-xs font-label text-label-md transition-colors duration-state-change ease-state-change hover:bg-surface-container-highest focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
               <span class="material-symbols-outlined text-title-md text-primary" aria-hidden="true">content_copy</span>
@@ -1165,7 +1284,11 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
 
       async function loadHealth() {
         try {
-          const res = await fetch('/health/data');
+          const authToken = new URLSearchParams(window.location.search).get('token') || '';
+          const fetchOpts = authToken
+            ? { headers: { Authorization: 'Bearer ' + authToken } }
+            : {};
+          const res = await fetch('/health/data', fetchOpts);
           if (!res.ok) throw new Error('HTTP ' + res.status);
           const data = await res.json();
           currentData = data;
