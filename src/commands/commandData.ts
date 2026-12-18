@@ -220,6 +220,11 @@ export function getCommandData() {
             )
             .addSubcommand(subcommand =>
                 subcommand
+                    .setName('health')
+                    .setDescription('Generate a secure link to the detailed health diagnostics UI')
+            )
+            .addSubcommand(subcommand =>
+                subcommand
                     .setName('error-log')
                     .setDescription('View logged errors with explanations, or clear the error log')
                     .addStringOption(option =>

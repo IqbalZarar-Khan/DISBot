@@ -16,6 +16,7 @@ import { handlePoller } from './poller';
 import { handleServerStats } from './server-stats';
 import { handleRoleMap } from './role-map';
 import { handleDashboard } from './dashboard-cmd';
+import { handleHealth } from './health-cmd';
 import { handleErrorLog } from './error-log';
 import { handleReplayWebhook } from './replay-webhook';
 import { logger } from '../../utils/logger';
@@ -94,6 +95,10 @@ export async function handleAdminCommand(interaction: ChatInputCommandInteractio
 
             case 'dashboard':
                 await handleDashboard(interaction);
+                break;
+
+            case 'health':
+                await handleHealth(interaction);
                 break;
 
             case 'error-log':

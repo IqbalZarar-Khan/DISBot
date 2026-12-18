@@ -613,7 +613,7 @@ function sendHealthUnauthorized(
     preferHtmlResponse: boolean
 ): FastifyReply {
     if (preferHtmlResponse && prefersHtml(request)) {
-        return reply.code(401).type('text/html; charset=utf-8').send(`<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><title>401 Unauthorized</title></head><body style="background:#0E0D15;color:#E5E0EC;font-family:'Instrument Sans',system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center;background:#1C1B23;border:1px solid #35343D;border-radius:12px;padding:2rem 2.5rem;max-width:420px"><h1 style="color:#FFB4AB;margin:0 0 0.75rem 0;font-size:1.35rem">Access Denied</h1><p style="color:#C9C4D6;margin:0">Valid authentication is required to view health diagnostics.</p></div></body></html>`);
+        return reply.code(401).type('text/html; charset=utf-8').send(`<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><title>401 Unauthorized</title></head><body style="background:#0E0D15;color:#E5E0EC;font-family:'Instrument Sans',system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center;background:#1C1B23;border:1px solid #35343D;border-radius:12px;padding:2rem 2.5rem;max-width:420px"><h1 style="color:#FFB4AB;margin:0 0 0.75rem 0;font-size:1.35rem">🔒 Access Denied</h1><p style="color:#C9C4D6;margin:0 0 0.5rem 0">Valid authentication is required to view health diagnostics.</p><p style="color:#928EA0;font-size:0.9rem;margin:0">Use <code>/admin health</code> (or <code>/admin dashboard</code>) in Discord to generate a link.</p></div></body></html>`);
     }
     return reply.code(401).send({ error: 'Unauthorized' });
 }
