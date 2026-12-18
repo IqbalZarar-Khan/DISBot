@@ -1,5 +1,6 @@
 import { Client, TextChannel, EmbedBuilder } from 'discord.js';
 import { captureError } from './sentry';
+import { redactSecrets } from './redact';
 
 export enum LogLevel {
     INFO = 'INFO',
@@ -274,25 +275,44 @@ export function initLogger(client: Client, channelId?: string): void {
     }
 }
 
+function createSanitizedError(error: Error, safeMessage: string, safeStack?: string): Error {
+    if (error.message === safeMessage && (!error.stack || error.stack === safeStack)) {
+        return error;
+    }
+    const sanitized = new Error(safeMessage);
+    sanitized.name = error.name;
+    if (safeStack) {
+        sanitized.stack = safeStack;
+    }
+    return sanitized;
+}
+
 /**
  * Log a message to console and optionally to Discord
  */
 export async function log(level: LogLevel, message: string, error?: Error): Promise<void> {
     const timestamp = new Date().toISOString();
     const prefix = getLogPrefix(level);
+    const safeMessage = redactSecrets(message);
+    const safeErrorMessage = error ? redactSecrets(error.message || 'No error message') : undefined;
+    const safeFullStack = error?.stack ? redactSecrets(error.stack) : undefined;
+    const safeStack = safeFullStack?.substring(0, 1500);
+    const safeError = error
+        ? createSanitizedError(error, safeErrorMessage || '', safeFullStack)
+        : undefined;
 
-    // Console log
-    console.log(`[${timestamp}] ${prefix} ${message}`);
-    if (error) {
-        console.error(error);
+    // Console log (always redacted)
+    console.log(`[${timestamp}] ${prefix} ${safeMessage}`);
+    if (safeError) {
+        console.error(safeError.stack || safeError.message);
     }
 
     // Store in general ring buffer
     logBuffer.push({
         timestamp,
         level,
-        message,
-        error: error?.message,
+        message: safeMessage,
+        error: safeErrorMessage,
     });
     if (logBuffer.length > LOG_BUFFER_SIZE) {
         logBuffer.shift();
@@ -300,10 +320,10 @@ export async function log(level: LogLevel, message: string, error?: Error): Prom
 
     // ── Store errors in dedicated error buffer ────────────────────────────────
     if (level === LogLevel.ERROR) {
-        const explanation = explainError(message, error);
+        const explanation = explainError(safeMessage, safeError);
 
         // Extract context tag from the message (e.g., "[MEMBERS:CREATE]" → "members:create")
-        const contextMatch = message.match(/\[([A-Z:_\s]+)\]/);
+        const contextMatch = safeMessage.match(/\[([A-Z:_\s]+)\]/);
         const context = contextMatch
             ? contextMatch[1].trim().toLowerCase()
             : undefined;
@@ -311,9 +331,9 @@ export async function log(level: LogLevel, message: string, error?: Error): Prom
         const entry: ErrorLogEntry = {
             id: ++errorIdCounter,
             timestamp,
-            message,
-            errorMessage: error?.message || 'No error message',
-            stack: error?.stack?.substring(0, 1500),
+            message: safeMessage,
+            errorMessage: safeErrorMessage || 'No error message',
+            stack: safeStack,
             context,
             explanation,
         };
@@ -326,11 +346,11 @@ export async function log(level: LogLevel, message: string, error?: Error): Prom
         // Persist to DB for crash survival (fire-and-forget)
         persistErrorToDb(entry).catch(() => {});
 
-        // Forward to Sentry if active (strips PII automatically)
+        // Forward to Sentry if active (strips PII and secrets automatically)
         try {
-            captureError(error || new Error(message), {
+            captureError(safeError || new Error(safeMessage), {
                 context,
-                message,
+                message: safeMessage,
                 severity: explanation.severity,
             });
         } catch {
@@ -345,20 +365,20 @@ export async function log(level: LogLevel, message: string, error?: Error): Prom
             if (channel) {
                 const embed = new EmbedBuilder()
                     .setTitle(`${getLogEmoji(level)} ${level}`)
-                    .setDescription(message)
+                    .setDescription(safeMessage)
                     .setColor(getLogColor(level))
                     .setTimestamp();
 
-                if (error) {
+                if (safeError) {
                     embed.addFields({
                         name: 'Error Details',
-                        value: `\`\`\`${error.message}\`\`\``
+                        value: `\`\`\`${safeErrorMessage || 'No error message'}\`\`\``
                     });
 
-                    if (error.stack) {
+                    if (safeStack) {
                         embed.addFields({
                             name: 'Stack Trace',
-                            value: `\`\`\`${error.stack.substring(0, 1000)}\`\`\``
+                            value: `\`\`\`${safeStack.substring(0, 1000)}\`\`\``
                         });
                     }
                 }
@@ -366,7 +386,7 @@ export async function log(level: LogLevel, message: string, error?: Error): Prom
                 await channel.send({ embeds: [embed] });
             }
         } catch (err) {
-            console.error('Failed to send log to Discord:', err);
+            console.error('Failed to send log to Discord:', redactSecrets((err as Error)?.message || String(err)));
         }
     }
 }
@@ -468,14 +488,15 @@ export async function loadPersistedErrors(): Promise<void> {
         for (const row of data) {
             try {
                 const parsed = JSON.parse(row.value);
+                const safeMsg = redactSecrets(parsed.message || '');
                 const entry: ErrorLogEntry = {
                     id: ++errorIdCounter,
                     timestamp: parsed.timestamp,
-                    message: parsed.message,
-                    errorMessage: parsed.errorMessage,
-                    stack: parsed.stack,
-                    context: parsed.context,
-                    explanation: explainError(parsed.message),
+                    message: safeMsg,
+                    errorMessage: redactSecrets(parsed.errorMessage || ''),
+                    stack: parsed.stack ? redactSecrets(parsed.stack) : undefined,
+                    context: parsed.context ? redactSecrets(parsed.context) : undefined,
+                    explanation: explainError(safeMsg),
                 };
                 errorBuffer.push(entry);
                 if (errorBuffer.length > ERROR_BUFFER_SIZE) {
