@@ -1,5 +1,50 @@
 import { Client } from 'discord.js';
 import { logger } from '../utils/logger';
+import {
+    incrementDiscordApiErrors,
+    incrementDiscordRateLimits,
+} from '../webhooks/metrics';
+
+/**
+ * Determine whether an error represents a Discord HTTP 429 rate-limit response.
+ */
+export function isDiscordRateLimitError(error: any): boolean {
+    if (!error) return false;
+    if (error?.status === 429 || error?.httpStatus === 429 || error?.code === 429) {
+        return true;
+    }
+    if (error?.name === 'RateLimitError') {
+        return true;
+    }
+    const errMsg = String(error?.message || error || '');
+    return /\b429\b|too many requests|rate\s*limit/i.test(errMsg);
+}
+
+/**
+ * Increment the Prometheus counter for Discord API errors.
+ * Exposed for direct use by REST/client hooks as well as internal error handlers.
+ */
+export function recordDiscordApiError(count: number = 1): void {
+    incrementDiscordApiErrors(count);
+}
+
+/**
+ * Increment the Prometheus counter for Discord API rate limits (HTTP 429).
+ * Exposed for direct use by discord.js REST `rateLimited` hooks or callers.
+ */
+export function recordDiscordRateLimit(count: number = 1): void {
+    incrementDiscordRateLimits(count);
+}
+
+/**
+ * Classify a Discord API / REST error and increment the appropriate Prometheus counter(s).
+ */
+export function recordDiscordError(error: any): void {
+    if (isDiscordRateLimitError(error)) {
+        incrementDiscordRateLimits(1);
+    }
+    incrementDiscordApiErrors(1);
+}
 
 /**
  * Error handler wrapper for async functions
@@ -64,6 +109,7 @@ export async function sendChannelWithRetry(
             return await channel.send(options);
         } catch (err: any) {
             lastError = err;
+            recordDiscordError(err);
             const errMsg = String(err?.message || err || '');
             // Discord API error codes that are non-transient (permissions, missing access, etc.)
             const isPermissionError =
@@ -113,6 +159,7 @@ export async function safeChannelSend(
     channelId: string,
     content: any
 ): Promise<boolean> {
+    let attemptedSend = false;
     try {
         const channel = await client.channels.fetch(channelId);
 
@@ -121,9 +168,13 @@ export async function safeChannelSend(
             return false;
         }
 
+        attemptedSend = true;
         await sendChannelWithRetry(channel, content, 3, `channel ${channelId}`);
         return true;
     } catch (error) {
+        if (!attemptedSend) {
+            recordDiscordError(error);
+        }
         logger.error(`Failed to send message to channel ${channelId}`, error as Error);
         return false;
     }

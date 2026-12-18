@@ -10,8 +10,7 @@ import { dashboardPlugin } from './dashboard';
 import { registerHealthRoutes } from './health';
 import { logWebhookReceived } from '../database/webhookCache';
 import { isDuplicateAsync, isGhostWebhook, startFilterCleanupInterval } from './webhookFilters';
-import { getDiagnosticCounters } from '../commands/admin/status';
-import { getWebhookQueue } from '../queue/webhookQueue';
+import { registerMetricsRoute } from './metrics';
 import { config } from '../config';
 
 let fastify: FastifyInstance | null = null;
@@ -70,73 +69,7 @@ export async function startWebhookServer(port: number, webhookSecret: string): P
     registerHealthRoutes(fastify);
 
     // ── Prometheus metrics endpoint ──────────────────────────────────
-    // Exposes runtime counters in the Prometheus text exposition format.
-    // Optional auth: set METRICS_TOKEN to require `Authorization: Bearer <token>`
-    // (or `?token=<token>`). If unset, the endpoint is open (local dev default).
-    fastify.get('/metrics', async (request: FastifyRequest, reply: FastifyReply) => {
-        const requiredToken = process.env.METRICS_TOKEN;
-        if (requiredToken) {
-            const authHeader = (request.headers['authorization'] || '') as string;
-            const bearer = authHeader.replace(/^Bearer\s+/i, '');
-            const queryToken = (request.query as Record<string, string>).token || '';
-            if (bearer !== requiredToken && queryToken !== requiredToken) {
-                return reply.code(401).send({ error: 'Unauthorized' });
-            }
-        }
-
-        const counters = getDiagnosticCounters();
-        const mem = process.memoryUsage();
-
-        const lines: string[] = [
-            '# HELP disbot_uptime_seconds Process uptime in seconds.',
-            '# TYPE disbot_uptime_seconds gauge',
-            `disbot_uptime_seconds ${process.uptime().toFixed(2)}`,
-            '# HELP disbot_process_resident_memory_bytes Resident memory size in bytes.',
-            '# TYPE disbot_process_resident_memory_bytes gauge',
-            `disbot_process_resident_memory_bytes ${mem.rss}`,
-            '# HELP disbot_process_heap_used_bytes Heap memory currently in use, in bytes.',
-            '# TYPE disbot_process_heap_used_bytes gauge',
-            `disbot_process_heap_used_bytes ${mem.heapUsed}`,
-            '# HELP disbot_webhooks_success_total Webhooks processed successfully since last counter load.',
-            '# TYPE disbot_webhooks_success_total counter',
-            `disbot_webhooks_success_total ${counters.webhookSuccessCount}`,
-            '# HELP disbot_webhooks_failed_total Webhooks whose handler threw an error.',
-            '# TYPE disbot_webhooks_failed_total counter',
-            `disbot_webhooks_failed_total ${counters.webhookFailCount}`,
-            '# HELP disbot_tier_detection_success_total Post tier detections that resolved to a mapped tier.',
-            '# TYPE disbot_tier_detection_success_total counter',
-            `disbot_tier_detection_success_total ${counters.tierDetectionSuccess}`,
-            '# HELP disbot_tier_detection_failed_total Post tier detections that fell back or failed.',
-            '# TYPE disbot_tier_detection_failed_total counter',
-            `disbot_tier_detection_failed_total ${counters.tierDetectionFail}`,
-            '# HELP disbot_last_webhook_timestamp_seconds Unix timestamp of the last received webhook (0 = never).',
-            '# TYPE disbot_last_webhook_timestamp_seconds gauge',
-            `disbot_last_webhook_timestamp_seconds ${counters.lastWebhookTimestamp ? Math.floor(counters.lastWebhookTimestamp / 1000) : 0}`,
-            '# HELP disbot_redis_connected Whether the Redis connection is up (1) or not (0).',
-            '# TYPE disbot_redis_connected gauge',
-            `disbot_redis_connected ${isRedisConnected() ? 1 : 0}`,
-        ];
-
-        // Queue depth (only available when Redis/BullMQ is active)
-        const queue = getWebhookQueue();
-        if (queue && isRedisConnected()) {
-            try {
-                const counts = await queue.getJobCounts('waiting', 'active', 'delayed', 'failed');
-                lines.push(
-                    '# HELP disbot_queue_jobs Jobs in the BullMQ webhook queue by state.',
-                    '# TYPE disbot_queue_jobs gauge',
-                    `disbot_queue_jobs{state="waiting"} ${counts.waiting ?? 0}`,
-                    `disbot_queue_jobs{state="active"} ${counts.active ?? 0}`,
-                    `disbot_queue_jobs{state="delayed"} ${counts.delayed ?? 0}`,
-                    `disbot_queue_jobs{state="failed"} ${counts.failed ?? 0}`,
-                );
-            } catch {
-                // Queue stats are best-effort — skip on error
-            }
-        }
-
-        return reply.type('text/plain; version=0.0.4').send(lines.join('\n') + '\n');
-    });
+    registerMetricsRoute(fastify);
 
     // ── OAuth Flow: Eliminates need for Postman/curl ─────────────────
     // GET /oauth/start → redirects creator to Patreon authorization page
