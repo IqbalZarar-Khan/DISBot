@@ -30,6 +30,7 @@ auto-deploy on `ClientReady`, so a restart picks up changes.
 | `/admin debug-logs` | Last 50 X-Ray debug log entries |
 | `/admin error-log [action] [severity] [count]` | Buffered errors with cause/fix explanations from the `explainError()` engine; `action: clear` resets |
 | `/admin dashboard` | Generate a secure JWT link to the web analytics dashboard (`/dashboard`) |
+| `/admin health` | Generate a secure 1-hour JWT link to the detailed health diagnostics UI (`/health/details`) |
 | `/admin export-data` | CSV export of patron data to DMs (root admin) |
 
 ### Webhook audit & replay
