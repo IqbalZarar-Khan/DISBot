@@ -7,6 +7,7 @@ import { routeWebhookEvent } from './router';
 import { enqueueWebhookEvent } from '../queue/webhookQueue';
 import { isRedisConnected } from '../database/redis';
 import { dashboardPlugin } from './dashboard';
+import { registerHealthRoutes } from './health';
 import { logWebhookReceived } from '../database/webhookCache';
 import { isDuplicateAsync, isGhostWebhook, startFilterCleanupInterval } from './webhookFilters';
 import { getDiagnosticCounters } from '../commands/admin/status';
@@ -65,42 +66,8 @@ export async function startWebhookServer(port: number, webhookSecret: string): P
         }
     });
 
-    // ── Health check helper ──────────────────────────────────────────
-    const getHealthPayload = async () => {
-        let discordStatus = 'connecting';
-        try {
-            const { client } = await import('../index');
-            discordStatus = client?.isReady() ? 'connected' : (config._isSetupMode ? 'setup_mode' : 'connecting');
-        } catch {
-            // Client not ready yet
-        }
-
-        let dbStatus = 'connecting';
-        try {
-            const { isDatabaseConnected } = await import('../database/db');
-            dbStatus = (await isDatabaseConnected()) ? 'connected' : 'degraded';
-        } catch {
-            // DB not ready yet
-        }
-
-        return {
-            status: 'ok',
-            uptime: Math.floor(process.uptime()),
-            discord: discordStatus,
-            db: dbStatus,
-            timestamp: new Date().toISOString(),
-        };
-    };
-
-    // Health check endpoint (root)
-    fastify.get('/', async (_request: FastifyRequest, reply: FastifyReply) => {
-        return reply.send(await getHealthPayload());
-    });
-
-    // Health check endpoint (explicit — BetterStack / Railway)
-    fastify.get('/health', async (_request: FastifyRequest, reply: FastifyReply) => {
-        return reply.send(await getHealthPayload());
-    });
+    // ── Health check routes (/ , /health , /health/data) ─────────────
+    registerHealthRoutes(fastify);
 
     // ── Prometheus metrics endpoint ──────────────────────────────────
     // Exposes runtime counters in the Prometheus text exposition format.
