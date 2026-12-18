@@ -5,6 +5,7 @@ import { isRedisConnected } from '../database/redis';
 import { getWebhookQueue } from '../queue/webhookQueue';
 import { getEnvTrustedIps, isIpTrusted, listTrustedIps, resolveClientIp } from '../auth/trustedIps';
 import { extractBearerOrQueryToken, getTokenMetadata, verifyApiToken } from '../auth/tokenManager';
+import { checkAuthRateLimit, clearAuthFailures, recordAuthFailure } from '../auth/rateLimiter';
 
 export const DEFAULT_LOOPBACK_IPS = ['127.0.0.1', '::1', '::ffff:127.0.0.1'] as const;
 
@@ -23,9 +24,10 @@ let discordRateLimitsTotal = 0;
 
 export interface MetricsAuthResult {
     authorized: boolean;
-    statusCode: 200 | 401 | 403;
+    statusCode: 200 | 401 | 403 | 429;
     error?: string;
     challengeBasic?: boolean;
+    retryAfterSec?: number;
 }
 
 export interface MetricsDependencies {
@@ -216,11 +218,23 @@ export async function authorizeMetricsRequestAsync(request: FastifyRequest): Pro
     const { dynamic, env } = await listTrustedIps();
     const dynamicEntries = dynamic.map((record) => record.entry);
     if (dynamicEntries.length > 0 && isIpTrusted(clientIp, dynamicEntries)) {
+        await clearAuthFailures(clientIp);
         return { authorized: true, statusCode: 200 };
+    }
+
+    const rateLimit = await checkAuthRateLimit(clientIp);
+    if (!rateLimit.allowed) {
+        return {
+            authorized: false,
+            statusCode: 429,
+            error: 'Too Many Requests',
+            retryAfterSec: rateLimit.retryAfterSec,
+        };
     }
 
     const hasExplicitIpAllowlist = rawAllowedIps.length > 0;
     if (hasExplicitIpAllowlist && !isIpTrusted(clientIp, env)) {
+        await recordAuthFailure(clientIp);
         return {
             authorized: false,
             statusCode: 403,
@@ -239,8 +253,10 @@ export async function authorizeMetricsRequestAsync(request: FastifyRequest): Pro
         const envTokenValid = hasEnvTokenAuth && Boolean(token) && timingSafeEqualStr(token, metricsToken);
         const basicValid = hasBasicAuth && verifyBasicAuthHeader(request, metricsBasicAuth);
         if (envTokenValid || botTokenValid || basicValid) {
+            await clearAuthFailures(clientIp);
             return { authorized: true, statusCode: 200 };
         }
+        await recordAuthFailure(clientIp);
         return {
             authorized: false,
             statusCode: 401,
@@ -250,13 +266,16 @@ export async function authorizeMetricsRequestAsync(request: FastifyRequest): Pro
     }
 
     if (allowPublic || hasExplicitIpAllowlist) {
+        await clearAuthFailures(clientIp);
         return { authorized: true, statusCode: 200 };
     }
 
     if (isIpTrusted(clientIp, DEFAULT_LOOPBACK_IPS)) {
+        await clearAuthFailures(clientIp);
         return { authorized: true, statusCode: 200 };
     }
 
+    await recordAuthFailure(clientIp);
     return {
         authorized: false,
         statusCode: 403,
@@ -410,9 +429,16 @@ export function registerMetricsRoute(
 ): void {
     fastify.get('/metrics', async (request: FastifyRequest, reply: FastifyReply) => {
         const auth = await authorizeMetricsRequestAsync(request);
+        reply.header('Cache-Control', 'no-store');
         if (!auth.authorized) {
+            if (auth.retryAfterSec !== undefined) {
+                reply.header('Retry-After', String(auth.retryAfterSec));
+            }
             if (auth.challengeBasic) {
                 reply.header('WWW-Authenticate', 'Basic realm="DISBot Metrics"');
+            }
+            if (auth.statusCode === 429) {
+                return reply.code(429).send({ error: auth.error, retryAfter: auth.retryAfterSec });
             }
             return reply.code(auth.statusCode).send({ error: auth.error });
         }

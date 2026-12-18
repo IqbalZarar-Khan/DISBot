@@ -11,6 +11,7 @@ export function getCommandData() {
             .setName('admin')
             .setDescription('Admin commands for bot management')
             .setDefaultMemberPermissions(0)
+            .setDMPermission(false)
             .addSubcommand(subcommand =>
                 subcommand
                     .setName('set-owner')
@@ -312,6 +313,7 @@ export function getCommandData() {
             .setName('trustedip')
             .setDescription('Manage trusted IP addresses and CIDR ranges for health/metrics endpoints (Root Admin only)')
             .setDefaultMemberPermissions(0)
+            .setDMPermission(false)
             .addSubcommand(subcommand =>
                 subcommand
                     .setName('add')

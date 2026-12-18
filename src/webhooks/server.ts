@@ -13,7 +13,7 @@ import { isDuplicateAsync, isGhostWebhook, startFilterCleanupInterval } from './
 import { registerMetricsRoute } from './metrics';
 import { config } from '../config';
 import { getFastifyTrustProxyConfig } from '../auth/trustedIps';
-import { sanitizeUrlPath } from '../utils/redact';
+import { redactSecrets, sanitizeUrlPath } from '../utils/redact';
 
 let fastify: FastifyInstance | null = null;
 
@@ -149,7 +149,7 @@ export async function startWebhookServer(port: number, webhookSecret: string): P
                 </html>
             `);
         } catch (err: any) {
-            const detail = err.response?.data?.error || err.message;
+            const detail = redactSecrets(String(err.response?.data?.error || err.message || 'Unknown error'));
             logger.error(`🔑 [OAUTH] Token exchange failed: ${detail}`);
             return reply.code(500).send(`❌ Token exchange failed: ${detail}`);
         }

@@ -5,7 +5,7 @@ import { config } from '../config';
  * Check if user is authorized to use admin commands
  */
 export function isAdmin(userId: string): boolean {
-    return userId === config.rootAdminId;
+    return Boolean(config.rootAdminId) && userId === config.rootAdminId;
 }
 
 /**

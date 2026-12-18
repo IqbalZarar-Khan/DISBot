@@ -106,6 +106,25 @@ export function sanitizeSentryEvent<T extends Sentry.ErrorEvent>(event: T): T {
             values: sanitized.exception.values.map((ex) => ({
                 ...ex,
                 ...(typeof ex.value === 'string' ? { value: redactSecrets(ex.value) } : {}),
+                ...(ex.stacktrace?.frames
+                    ? {
+                        stacktrace: {
+                            ...ex.stacktrace,
+                            frames: ex.stacktrace.frames.map((frame) => ({
+                                ...frame,
+                                ...(typeof frame.context_line === 'string'
+                                    ? { context_line: redactSecrets(frame.context_line) }
+                                    : {}),
+                                ...(Array.isArray(frame.pre_context)
+                                    ? { pre_context: frame.pre_context.map((line) => redactSecrets(line)) }
+                                    : {}),
+                                ...(Array.isArray(frame.post_context)
+                                    ? { post_context: frame.post_context.map((line) => redactSecrets(line)) }
+                                    : {}),
+                            })),
+                        },
+                    }
+                    : {}),
             })),
         };
     }
@@ -148,18 +167,33 @@ export function initSentry(): void {
     console.log('🛡️  [SENTRY] Initialized successfully');
 }
 
+function sanitizeErrorInstance(err: Error): Error {
+    const safeMessage = redactSecrets(err.message || '');
+    const safeStack = err.stack ? redactSecrets(err.stack) : undefined;
+    if (err.message === safeMessage && (!err.stack || err.stack === safeStack)) {
+        return err;
+    }
+    const sanitized = new Error(safeMessage);
+    sanitized.name = err.name;
+    if (safeStack) {
+        sanitized.stack = safeStack;
+    }
+    return sanitized;
+}
+
 /**
  * Capture an exception in Sentry with optional contextual metadata.
- * Strips PII and redacts secrets from context metadata before sending.
+ * Strips PII and redacts secrets from error and context metadata before sending.
  */
 export function captureError(err: Error, context?: Record<string, unknown>): void {
     if (!initialized) return;
+    const safeErr = sanitizeErrorInstance(err);
     Sentry.withScope((scope) => {
         if (context) {
             const safeContext = scrubSensitiveValue(context) as Record<string, unknown>;
             scope.setExtras(safeContext);
         }
-        Sentry.captureException(err);
+        Sentry.captureException(safeErr);
     });
 }
 

@@ -2,6 +2,7 @@ import { ChatInputCommandInteraction, EmbedBuilder } from 'discord.js';
 import { checkAdminPermission } from '../../middleware/adminCheck';
 import { config } from '../../config';
 import { logger } from '../../utils/logger';
+import { redactSecrets } from '../../utils/redact';
 import jwt from 'jsonwebtoken';
 
 /**
@@ -61,7 +62,8 @@ export async function handleDashboard(interaction: ChatInputCommandInteraction):
         logger.info(`📊 [DASHBOARD] Link generated for ${interaction.user.tag}`);
 
     } catch (error: any) {
-        await interaction.editReply({ content: `❌ Failed to generate dashboard link: ${error.message}` });
+        const safeMsg = redactSecrets(error?.message || 'Unknown error');
+        await interaction.editReply({ content: `❌ Failed to generate dashboard link: ${safeMsg}` });
         logger.error('Error in /admin dashboard', error as Error);
     }
 }

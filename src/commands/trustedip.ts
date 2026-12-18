@@ -2,6 +2,7 @@ import { ChatInputCommandInteraction, EmbedBuilder } from 'discord.js';
 import { checkAdminPermission } from '../middleware/adminCheck';
 import { config } from '../config';
 import { logger } from '../utils/logger';
+import { redactSecrets } from '../utils/redact';
 import {
     TrustedIpActor,
     TrustedIpRecord,
@@ -229,8 +230,9 @@ export async function handleTrustedIpCommand(interaction: ChatInputCommandIntera
         });
     } catch (error: any) {
         logger.error('Error in /trustedip command', error as Error);
+        const safeErrMsg = redactSecrets(error?.message || 'Unknown error');
         await interaction.editReply({
-            content: `❌ Failed to process \`/trustedip ${subcommand}\`: ${error?.message || 'Unknown error'}`,
+            content: `❌ Failed to process \`/trustedip ${subcommand}\`: ${safeErrMsg}`,
         });
     }
 }

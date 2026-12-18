@@ -298,8 +298,12 @@ function parseEntryInternal(raw: string): { parsed?: ParsedEntry; error?: string
             return { error: `Invalid IPv6 address in CIDR: "${trimmed}".` };
         }
 
-        // Convert IPv4-mapped IPv6 CIDR (::ffff:a.b.c.d/96..128) to IPv4 CIDR so ::ffff:0.0.0.0/96 cannot bypass /0 check.
-        if (isIpv4MappedIpv6(value) && prefix >= 96) {
+        // Convert IPv4-mapped IPv6 CIDR (::ffff:a.b.c.d/96..128) to IPv4 CIDR so ::ffff:0.0.0.0/96 cannot bypass /0 check,
+        // and reject IPv4-mapped IPv6 CIDRs with prefix < 96 which would otherwise collapse to ::/<prefix>.
+        if (isIpv4MappedIpv6(value)) {
+            if (prefix < 96) {
+                return { error: `IPv4-mapped IPv6 CIDR prefix must be between 97 and 128 (got /${prefix}).` };
+            }
             const v4Prefix = prefix - 96;
             if (v4Prefix === 0) {
                 return { error: 'Wildcard IPv4-mapped CIDR (::ffff:0.0.0.0/96) is rejected for security.' };

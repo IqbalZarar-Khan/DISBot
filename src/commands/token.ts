@@ -20,7 +20,8 @@ export function getTokenCommandBuilder(): SlashCommandBuilder {
     const builder = new SlashCommandBuilder()
         .setName('token')
         .setDescription('Manage bot-generated API tokens for health and metrics endpoints (Root Admin only)')
-        .setDefaultMemberPermissions(0);
+        .setDefaultMemberPermissions(0)
+        .setDMPermission(false);
 
     builder.addSubcommand((subcommand) =>
         subcommand

@@ -2,6 +2,7 @@ import { ChatInputCommandInteraction, EmbedBuilder } from 'discord.js';
 import { checkAdminPermission } from '../../middleware/adminCheck';
 import { config } from '../../config';
 import { logger } from '../../utils/logger';
+import { redactSecrets } from '../../utils/redact';
 import jwt from 'jsonwebtoken';
 
 /**
@@ -59,7 +60,8 @@ export async function handleHealth(interaction: ChatInputCommandInteraction): Pr
         logger.info(`🩺 [HEALTH] Link generated for ${interaction.user.tag}`);
 
     } catch (error: any) {
-        await interaction.editReply({ content: `❌ Failed to generate health diagnostics link: ${error.message}` });
+        const safeMsg = redactSecrets(error?.message || 'Unknown error');
+        await interaction.editReply({ content: `❌ Failed to generate health diagnostics link: ${safeMsg}` });
         logger.error('Error in /admin health', error as Error);
     }
 }

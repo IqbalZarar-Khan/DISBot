@@ -2,6 +2,9 @@ import { FastifyInstance, FastifyPluginAsync, FastifyReply, FastifyRequest } fro
 import jwt from 'jsonwebtoken';
 import { config } from '../config';
 import { getSupabase } from '../database/supabase';
+import { checkAuthRateLimit, clearAuthFailures, recordAuthFailure } from '../auth/rateLimiter';
+import { resolveClientIp } from '../auth/trustedIps';
+import { redactSecrets } from '../utils/redact';
 import {
     DashboardOverviewData,
     DashboardOverviewDependencies,
@@ -52,9 +55,9 @@ export function extractDashboardToken(request: FastifyRequest): string {
 export function verifyDashboardToken(token: string): any {
     if (!token) return null;
     try {
-        const secret = config.webhookSecret;
+        const secret = (config.webhookSecret || process.env.WEBHOOK_SECRET || '').trim();
         if (!secret) return null;
-        const payload = jwt.verify(token, secret) as any;
+        const payload = jwt.verify(token, secret, { algorithms: ['HS256'] }) as any;
         if (payload?.type !== 'dashboard') return null;
         return payload;
     } catch {
@@ -184,7 +187,7 @@ export async function buildCombinedDashboardOverview(
         recentMembers30d: 0,
         totalTiers: (config.tierConfig || []).length,
         analyticsAvailable: false,
-        analyticsError: analyticsResult.error,
+        analyticsError: redactSecrets(analyticsResult.error),
         telemetry,
     };
 }
@@ -210,25 +213,57 @@ export function registerDashboardApiRoutes(
     deps: DashboardOverviewDependencies = {}
 ): void {
     fastify.get('/api/dashboard/overview', async (request: FastifyRequest, reply: FastifyReply) => {
+        const clientIp = resolveClientIp({
+            ip: request.ip || '',
+            headers: (request.headers || {}) as Record<string, unknown>,
+        });
+        const rateLimit = await checkAuthRateLimit(clientIp);
+        if (!rateLimit.allowed) {
+            reply.header('Retry-After', String(rateLimit.retryAfterSec));
+            reply.header('Cache-Control', 'no-store');
+            return reply.code(429).send({
+                error: 'Too Many Requests',
+                retryAfter: rateLimit.retryAfterSec,
+            });
+        }
+
         const authorized = verifyFn
             ? await verifyFn(request)
             : Boolean(verifyDashboardToken(extractDashboardToken(request)));
 
         if (!authorized) {
+            await recordAuthFailure(clientIp);
+            reply.header('Cache-Control', 'no-store');
             return reply.code(401).send({ error: 'Unauthorized' });
         }
 
+        await clearAuthFailures(clientIp);
+        reply.header('Cache-Control', 'no-store');
         return handleOverviewRoute(request, reply, deps);
     });
 }
 
 function sendUnauthorizedHtml(reply: FastifyReply): FastifyReply {
+    reply.header('Cache-Control', 'no-store');
     return reply.code(401).type('text/html').send(`
         <html><body style="background:#0E0D15;color:#E5E0EC;font-family:'Instrument Sans',system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0">
         <div style="text-align:center;background:#1C1B23;border:1px solid #35343D;border-radius:12px;padding:2rem 2.5rem;max-width:420px">
             <h1 style="color:#FFB4AB;margin:0 0 0.75rem 0;font-size:1.35rem">🔒 Access Denied</h1>
             <p style="color:#C9C4D6;margin:0 0 0.5rem 0">This dashboard link is invalid or expired.</p>
             <p style="color:#928EA0;font-size:0.9rem;margin:0">Use <code>/admin dashboard</code> in Discord to generate a new link.</p>
+        </div></body></html>
+    `);
+}
+
+function sendRateLimitedHtml(reply: FastifyReply, retryAfterSec: number): FastifyReply {
+    reply.header('Retry-After', String(retryAfterSec));
+    reply.header('Cache-Control', 'no-store');
+    return reply.code(429).type('text/html; charset=utf-8').send(`
+        <html><body style="background:#0E0D15;color:#E5E0EC;font-family:'Instrument Sans',system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0">
+        <div style="text-align:center;background:#1C1B23;border:1px solid #35343D;border-radius:12px;padding:2rem 2.5rem;max-width:420px">
+            <h1 style="color:#FFB4AB;margin:0 0 0.75rem 0;font-size:1.35rem">⏳ Too Many Requests</h1>
+            <p style="color:#C9C4D6;margin:0 0 0.5rem 0">Too many failed authentication attempts.</p>
+            <p style="color:#928EA0;font-size:0.9rem;margin:0">Please try again in ${retryAfterSec} seconds.</p>
         </div></body></html>
     `);
 }
@@ -241,14 +276,39 @@ export const dashboardPlugin: FastifyPluginAsync = async (fastify, _opts) => {
 
     // Auth hook for all dashboard routes
     fastify.addHook('onRequest', async (request: FastifyRequest, reply: FastifyReply) => {
+        const clientIp = resolveClientIp({
+            ip: request.ip || '',
+            headers: (request.headers || {}) as Record<string, unknown>,
+        });
+        const requestPath = request.url.split('?')[0];
+        const isDataRoute = requestPath.includes('/data/');
+
+        const rateLimit = await checkAuthRateLimit(clientIp);
+        if (!rateLimit.allowed) {
+            reply.header('Retry-After', String(rateLimit.retryAfterSec));
+            reply.header('Cache-Control', 'no-store');
+            if (isDataRoute) {
+                return reply.code(429).send({
+                    error: 'Too Many Requests',
+                    retryAfter: rateLimit.retryAfterSec,
+                });
+            }
+            return sendRateLimitedHtml(reply, rateLimit.retryAfterSec);
+        }
+
         const token = extractDashboardToken(request);
 
         if (!token || !verifyDashboardToken(token)) {
-            if (request.url.includes('/data/')) {
+            await recordAuthFailure(clientIp);
+            reply.header('Cache-Control', 'no-store');
+            if (isDataRoute) {
                 return reply.code(401).send({ error: 'Unauthorized' });
             }
             return sendUnauthorizedHtml(reply);
         }
+
+        await clearAuthFailures(clientIp);
+        reply.header('Cache-Control', 'no-store');
     });
 
     // ── API Endpoints ──────────────────────────────────────
@@ -258,7 +318,7 @@ export const dashboardPlugin: FastifyPluginAsync = async (fastify, _opts) => {
             const overview = await fetchAnalyticsOverviewCounts();
             return reply.send(overview);
         } catch (err: any) {
-            return reply.code(500).send({ error: err.message });
+            return reply.code(500).send({ error: redactSecrets(err?.message || 'Internal server error') });
         }
     });
 
@@ -295,7 +355,7 @@ export const dashboardPlugin: FastifyPluginAsync = async (fastify, _opts) => {
 
             return reply.send(result);
         } catch (err: any) {
-            return reply.code(500).send({ error: err.message });
+            return reply.code(500).send({ error: redactSecrets(err?.message || 'Internal server error') });
         }
     });
 
@@ -356,7 +416,7 @@ export const dashboardPlugin: FastifyPluginAsync = async (fastify, _opts) => {
 
             return reply.send({ labels, newPerDay: data, cumulative });
         } catch (err: any) {
-            return reply.code(500).send({ error: err.message });
+            return reply.code(500).send({ error: redactSecrets(err?.message || 'Internal server error') });
         }
     });
 
@@ -388,19 +448,19 @@ export const dashboardPlugin: FastifyPluginAsync = async (fastify, _opts) => {
 
             return reply.send(enrichedMembers);
         } catch (err: any) {
-            return reply.code(500).send({ error: err.message });
+            return reply.code(500).send({ error: redactSecrets(err?.message || 'Internal server error') });
         }
     });
 
     // ── SPA HTML ────────────────────────────────────────────────
 
-    fastify.get('/', async (request: FastifyRequest, reply: FastifyReply) => {
-        const token = extractDashboardToken(request);
-        return reply.type('text/html; charset=utf-8').send(getDashboardHTML(token));
+    fastify.get('/', async (_request: FastifyRequest, reply: FastifyReply) => {
+        // Never embed the raw request token in server-rendered HTML; client JS reads ?token= from location.search.
+        return reply.type('text/html; charset=utf-8').send(getDashboardHTML(''));
     });
 };
 
-export function getDashboardHTML(token: string): string {
+export function getDashboardHTML(token: string = ''): string {
     const serializedToken = JSON.stringify(token || '')
         .replace(/</g, '\\u003c')
         .replace(/>/g, '\\u003e');

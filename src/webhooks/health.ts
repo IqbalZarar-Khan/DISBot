@@ -7,6 +7,7 @@ import { config } from '../config';
 import { isRedisConnected, getRedis } from '../database/redis';
 import { isClientIpExplicitlyTrusted, resolveClientIp } from '../auth/trustedIps';
 import { extractBearerOrQueryToken, verifyApiToken } from '../auth/tokenManager';
+import { checkAuthRateLimit, clearAuthFailures, recordAuthFailure } from '../auth/rateLimiter';
 
 export type DependencyStatus = 'ok' | 'degraded' | 'connecting' | 'setup_mode' | 'standby' | 'unconfigured';
 
@@ -562,7 +563,7 @@ export function verifyHealthAuthToken(token: string): boolean {
     const jwtSecret = (config.webhookSecret || process.env.WEBHOOK_SECRET || '').trim();
     if (jwtSecret) {
         try {
-            const payload = jwt.verify(token, jwtSecret) as { type?: string };
+            const payload = jwt.verify(token, jwtSecret, { algorithms: ['HS256'] }) as { type?: string };
             if (payload && (payload.type === 'dashboard' || payload.type === 'health')) {
                 return true;
             }
@@ -572,6 +573,41 @@ export function verifyHealthAuthToken(token: string): boolean {
     }
 
     return false;
+}
+
+export interface HealthAuthDecision {
+    authorized: boolean;
+    statusCode: 200 | 401 | 429;
+    retryAfterSec?: number;
+}
+
+async function authorizeHealthRequest(request: FastifyRequest): Promise<HealthAuthDecision> {
+    const clientIp = resolveClientIp({
+        ip: request.ip || '',
+        headers: (request.headers || {}) as Record<string, unknown>,
+    });
+    if (clientIp && await isClientIpExplicitlyTrusted(clientIp)) {
+        await clearAuthFailures(clientIp);
+        return { authorized: true, statusCode: 200 };
+    }
+
+    const rateLimit = await checkAuthRateLimit(clientIp);
+    if (!rateLimit.allowed) {
+        return {
+            authorized: false,
+            statusCode: 429,
+            retryAfterSec: rateLimit.retryAfterSec,
+        };
+    }
+
+    const token = extractBearerOrQueryToken(request, true) || extractHealthToken(request);
+    if (token && (verifyHealthAuthToken(token) || await verifyApiToken('health', token))) {
+        await clearAuthFailures(clientIp);
+        return { authorized: true, statusCode: 200 };
+    }
+
+    await recordAuthFailure(clientIp);
+    return { authorized: false, statusCode: 401 };
 }
 
 export async function isHealthAuthorized(request: FastifyRequest): Promise<boolean> {
@@ -628,10 +664,25 @@ function sendHealthUnauthorized(
     reply: FastifyReply,
     preferHtmlResponse: boolean
 ): FastifyReply {
+    reply.header('Cache-Control', 'no-store');
     if (preferHtmlResponse && prefersHtml(request)) {
         return reply.code(401).type('text/html; charset=utf-8').send(`<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><title>401 Unauthorized</title></head><body style="background:#0E0D15;color:#E5E0EC;font-family:'Instrument Sans',system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center;background:#1C1B23;border:1px solid #35343D;border-radius:12px;padding:2rem 2.5rem;max-width:420px"><h1 style="color:#FFB4AB;margin:0 0 0.75rem 0;font-size:1.35rem">🔒 Access Denied</h1><p style="color:#C9C4D6;margin:0 0 0.5rem 0">Valid authentication is required to view health diagnostics.</p><p style="color:#928EA0;font-size:0.9rem;margin:0">Use <code>/admin health</code> (or <code>/admin dashboard</code>) in Discord to generate a link.</p></div></body></html>`);
     }
     return reply.code(401).send({ error: 'Unauthorized' });
+}
+
+function sendHealthRateLimited(
+    request: FastifyRequest,
+    reply: FastifyReply,
+    retryAfterSec: number,
+    preferHtmlResponse: boolean
+): FastifyReply {
+    reply.header('Retry-After', String(retryAfterSec));
+    reply.header('Cache-Control', 'no-store');
+    if (preferHtmlResponse && prefersHtml(request)) {
+        return reply.code(429).type('text/html; charset=utf-8').send(`<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><title>429 Too Many Requests</title></head><body style="background:#0E0D15;color:#E5E0EC;font-family:'Instrument Sans',system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center;background:#1C1B23;border:1px solid #35343D;border-radius:12px;padding:2rem 2.5rem;max-width:420px"><h1 style="color:#FFB4AB;margin:0 0 0.75rem 0;font-size:1.35rem">⏳ Too Many Requests</h1><p style="color:#C9C4D6;margin:0 0 0.5rem 0">Too many failed authentication attempts.</p><p style="color:#928EA0;font-size:0.9rem;margin:0">Please try again in ${retryAfterSec} seconds.</p></div></body></html>`);
+    }
+    return reply.code(429).send({ error: 'Too Many Requests', retryAfter: retryAfterSec });
 }
 
 /**
@@ -652,16 +703,26 @@ export function registerHealthRoutes(
     });
 
     fastify.get('/health/details', async (request: FastifyRequest, reply: FastifyReply) => {
-        if (!(await isHealthAuthorized(request))) {
+        const auth = await authorizeHealthRequest(request);
+        if (!auth.authorized) {
+            if (auth.statusCode === 429) {
+                return sendHealthRateLimited(request, reply, auth.retryAfterSec ?? 1, true);
+            }
             return sendHealthUnauthorized(request, reply, true);
         }
+        reply.header('Cache-Control', 'no-store');
         return reply.type('text/html; charset=utf-8').send(getHealthHTML());
     });
 
     fastify.get('/health/data', async (request: FastifyRequest, reply: FastifyReply) => {
-        if (!(await isHealthAuthorized(request))) {
+        const auth = await authorizeHealthRequest(request);
+        if (!auth.authorized) {
+            if (auth.statusCode === 429) {
+                return sendHealthRateLimited(request, reply, auth.retryAfterSec ?? 1, false);
+            }
             return sendHealthUnauthorized(request, reply, false);
         }
+        reply.header('Cache-Control', 'no-store');
         const payload = await getHealthPayload(deps, { recordProbe: true, endpoint: 'GET /health/data' });
         const telemetry = getHealthTelemetry(payload);
         return reply.send({ payload, telemetry });
