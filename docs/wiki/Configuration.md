@@ -29,8 +29,11 @@ All configuration is environment-based (`.env` locally; platform env vars in the
 |---|---|---|
 | `WEBHOOK_SECRET` | ✅ | Patreon webhook signing secret (HMAC-MD5 verification) and JWT signing key for `/dashboard` & detailed health endpoints |
 | `WEBHOOK_PORT` | — | HTTP port; overridden by platform `PORT`. Default 3000 |
-| `PUBLIC_URL` | — | Public base URL for OAuth redirects and dashboard links |
-| `METRICS_TOKEN` | — | When set, `/metrics` requires `Authorization: Bearer <token>` (or `?token=`). Unset = open. Also used as fallback token for `/health/details` and `/health/data` when `HEALTH_TOKEN` is unset |
+| `PUBLIC_URL` | — | Public base URL for OAuth redirects, `/admin dashboard`, and `/admin health` links |
+| `METRICS_TOKEN` | — | Bearer/`?token=` secret for `/metrics` (`401` on failure). Also used as fallback token for `/health/details` and `/health/data` when `HEALTH_TOKEN` is unset |
+| `METRICS_BASIC_AUTH` | — | `username:password` for HTTP Basic Auth on `/metrics` (`401` with `WWW-Authenticate: Basic` on failure) |
+| `METRICS_ALLOWED_IPS` | — | Comma-separated IP allowlist for `/metrics` (normalizes `::ffff:` IPv4-mapped IPv6; `403` on mismatch). Defaults to loopback (`127.0.0.1`, `::1`, `::ffff:127.0.0.1`) when neither `METRICS_TOKEN` nor `METRICS_BASIC_AUTH` is set |
+| `METRICS_ALLOW_PUBLIC` | — | Set to `true` to allow unauthenticated public access to `/metrics` when neither `METRICS_TOKEN`, `METRICS_BASIC_AUTH`, nor `METRICS_ALLOWED_IPS` is configured |
 | `HEALTH_TOKEN` | — | Token for authenticated health endpoints (`/health/details` and `/health/data`) via `Authorization: Bearer <token>` or `?token=<token>`. Falls back to `METRICS_TOKEN` or a `WEBHOOK_SECRET`-signed JWT (`type: 'dashboard'` or `'health'`); fails closed (`401`) if none are set |
 
 ### Observability & Tunnels
