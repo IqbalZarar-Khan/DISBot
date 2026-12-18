@@ -27,15 +27,17 @@ All configuration is environment-based (`.env` locally; platform env vars in the
 
 | Variable | Required | Purpose |
 |---|---|---|
-| `WEBHOOK_SECRET` | ✅ | Patreon webhook signing secret (HMAC-MD5 verification) |
+| `WEBHOOK_SECRET` | ✅ | Patreon webhook signing secret (HMAC-MD5 verification) and JWT signing key for `/dashboard` & detailed health endpoints |
 | `WEBHOOK_PORT` | — | HTTP port; overridden by platform `PORT`. Default 3000 |
 | `PUBLIC_URL` | — | Public base URL for OAuth redirects and dashboard links |
-| `METRICS_TOKEN` | — | When set, `/metrics` requires `Authorization: Bearer <token>` (or `?token=`). Unset = open |
+| `METRICS_TOKEN` | — | When set, `/metrics` requires `Authorization: Bearer <token>` (or `?token=`). Unset = open. Also used as fallback token for `/health/details` and `/health/data` when `HEALTH_TOKEN` is unset |
+| `HEALTH_TOKEN` | — | Token for authenticated health endpoints (`/health/details` and `/health/data`) via `Authorization: Bearer <token>` or `?token=<token>`. Falls back to `METRICS_TOKEN` or a `WEBHOOK_SECRET`-signed JWT (`type: 'dashboard'` or `'health'`); fails closed (`401`) if none are set |
 
 ### Observability & Tunnels
 
 | Variable | Required | Purpose |
 |---|---|---|
+| `DEPLOY_REGION` | — | Deployment region label reported by `/health/details` and `/health/data` (e.g., `us-east-1` on AWS EC2). See [Deployment Region](#deployment-region) below |
 | `SENTRY_DSN` | — | Sentry error tracking & breadcrumbs (no-op if unset) |
 | `TUNNEL_TOKEN` | — | Cloudflare named tunnel token for portable ingress |
 | `CLOUDFLARE_TUNNEL_URL` | — | Custom Cloudflare Tunnel URL override |
@@ -74,6 +76,25 @@ All configuration is environment-based (`.env` locally; platform env vars in the
 
 Runtime-only: `RAILWAY_PUBLIC_DOMAIN` / `RAILWAY_STATIC_URL` are read by the setup wizard for
 URL detection on Railway.
+
+## Deployment Region
+
+The detailed health endpoints (`/health/details` and `/health/data`) report a `region` label so
+operators can identify which host/region is serving traffic. It resolves in this order:
+
+1. `DEPLOY_REGION`
+2. `REGION`
+3. `AWS_REGION`
+4. `AWS_DEFAULT_REGION`
+5. `RAILWAY_REGION`
+6. `RENDER_REGION`
+7. `FLY_REGION`
+
+If none of these environment variables is set, it falls back to `unconfigured`.
+
+> **AWS EC2 / VPS note:** EC2 instances do not inject `AWS_REGION` automatically unless your
+> runtime or unit file sets it. Add `DEPLOY_REGION=us-east-1` (or `REGION` / `AWS_REGION`) to
+> `.env` so health telemetry displays your real deployment region instead of `unconfigured`.
 
 ## `TIER_CONFIG`
 
