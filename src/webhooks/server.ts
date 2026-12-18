@@ -66,7 +66,7 @@ export async function startWebhookServer(port: number, webhookSecret: string): P
         }
     });
 
-    // ── Health check routes (/ , /health , /health/data) ─────────────
+    // ── Health check routes (/ , /health , /health/details , /health/data) ──
     registerHealthRoutes(fastify);
 
     // ── Prometheus metrics endpoint ──────────────────────────────────
